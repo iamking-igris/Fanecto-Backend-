@@ -1,0 +1,29 @@
+from fastapi import APIRouter
+
+from app.api.v1.endpoints import (
+    admin,
+    auth,
+    inspections,
+    messages,
+    notifications,
+    payments,
+    properties,
+    roommates,
+    support,
+    uploads,
+    webhooks,
+)
+
+api_router = APIRouter()
+api_router.include_router(auth.router)
+api_router.include_router(properties.router)
+api_router.include_router(inspections.router)
+api_router.include_router(messages.router)
+api_router.include_router(roommates.router)
+api_router.include_router(payments.router)
+api_router.include_router(notifications.router)
+api_router.include_router(support.router)
+api_router.include_router(admin.router)
+api_router.include_router(uploads.router)
+api_router.include_router(uploads.files_router)
+api_router.include_router(webhooks.router)

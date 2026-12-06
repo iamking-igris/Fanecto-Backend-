@@ -1,0 +1,78 @@
+from __future__ import annotations
+
+from datetime import datetime
+
+from pydantic import BaseModel, Field
+
+
+class InspectionRequestCreate(BaseModel):
+    property_id: str
+    inspector_id: str
+
+
+class InspectionQuoteCreate(BaseModel):
+    inspection_id: str
+    scheduled_at: datetime
+    inspection_fee: int = Field(ge=1000)
+    transport_fee: int = Field(default=0, ge=0)
+    other_fee: int = Field(default=0, ge=0)
+    other_label: str | None = None
+    note: str | None = Field(default=None, max_length=500)
+
+
+class QuoteRespondRequest(BaseModel):
+    action: str = Field(description="accept|decline")
+
+
+class InspectionPublic(BaseModel):
+    id: str
+    property_id: str
+    seeker_id: str
+    inspector_id: str
+    status: str
+    fee_total: int
+    scheduled_at: datetime | None
+    chat_unlocked: bool
+    property_authorization_status: str
+    report_status: str
+    payout_status: str
+    paid_at: datetime | None
+    created_at: datetime
+    refund_status: str | None = None
+    conversation_id: str | None = None
+    latest_quote: "QuotePublic | None" = None
+
+    model_config = {"from_attributes": True}
+
+
+class QuotePublic(BaseModel):
+    id: str
+    inspection_id: str
+    inspection_fee: int
+    transport_fee: int
+    other_fee: int
+    total_payable: int
+    fanecto_share: int
+    inspector_share: int
+    scheduled_at: datetime
+    status: str
+    note: str | None
+    version: int
+    created_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+# InspectionPublic.latest_quote references QuotePublic (defined above it in
+# source order was not possible without reordering) — resolve the forward ref.
+InspectionPublic.model_rebuild()
+
+
+class AccessDecisionRequest(BaseModel):
+    decision: str = Field(description="approve|decline|suggest_time")
+    note: str | None = None
+    suggested_scheduled_at: datetime | None = None
+
+
+class ReportSubmitRequest(BaseModel):
+    body: dict

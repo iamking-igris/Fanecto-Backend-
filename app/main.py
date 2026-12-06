@@ -1,0 +1,98 @@
+from contextlib import asynccontextmanager
+import logging
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from sqlalchemy import text
+
+from app import __version__
+from app.api.v1.router import api_router
+from app.core.config import get_settings
+from app.core.exceptions import FanectoError, fanecto_error_handler
+from app.core.logging import setup_logging
+from app.database.base import Base
+from app.database.session import get_engine
+import app.models  # noqa: F401
+
+logger = logging.getLogger(__name__)
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    setup_logging()
+    settings = get_settings()
+    engine = get_engine()
+    if settings.database_url.startswith("sqlite"):
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+    yield
+    await engine.dispose()
+
+
+def create_app() -> FastAPI:
+    settings = get_settings()
+    application = FastAPI(
+        title="Fanecto API",
+        version=__version__,
+        docs_url="/docs",
+        redoc_url="/redoc",
+        lifespan=lifespan,
+    )
+    application.add_middleware(
+        CORSMiddleware,
+        allow_origins=settings.effective_cors_origins,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+    application.add_exception_handler(FanectoError, fanecto_error_handler)
+    application.include_router(api_router, prefix=settings.api_prefix)
+
+    @application.get("/health")
+    async def health() -> dict:
+        return {"status": "ok", "version": __version__}
+
+    @application.get("/health/database")
+    async def database_health() -> JSONResponse:
+        try:
+            engine = get_engine()
+            dialect = engine.url.get_backend_name()
+            async with engine.connect() as connection:
+                result = await connection.execute(text("SELECT 1"))
+                if result.scalar_one() != 1:
+                    raise RuntimeError("Unexpected database health-query result")
+        except Exception as exc:
+            logger.warning(
+                "Database health check failed: exception_type=%s",
+                type(exc).__name__,
+            )
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "status": "unhealthy",
+                    "database": "disconnected",
+                    "provider": "Neon PostgreSQL",
+                    "message": "Database connection failed",
+                },
+            )
+
+        provider = "Neon PostgreSQL" if dialect == "postgresql" else "PostgreSQL"
+        return JSONResponse(
+            status_code=200,
+            content={
+                "status": "healthy",
+                "database": "connected",
+                "provider": provider,
+                "message": "Database connection successful",
+            },
+        )
+
+    @application.get("/ready")
+    async def ready() -> dict:
+        return {"status": "ready", "environment": settings.environment}
+
+    return application
+
+
+app = create_app()
