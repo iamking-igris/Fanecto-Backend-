@@ -14,7 +14,7 @@ from app.models.platform import Notification, RentPaymentRequest
 from app.models.property import Property
 from app.models.user import User
 from app.services.inspection_finance import rental_platform_fee
-from app.services.property_status import mark_property_rented
+from app.services.property_status import STATUS_PUBLISHED, mark_property_rented
 
 
 async def create_rent_request(
@@ -36,6 +36,8 @@ async def create_rent_request(
         role=user.role, owner_id=prop.owner_user_id, agent_id=prop.agent_user_id, user_id=user.id
     ):
         raise ForbiddenError("Not allowed to request rent for this property")
+    if prop.status != STATUS_PUBLISHED or prop.deleted_at is not None:
+        raise ConflictError("Rent can only be requested for a published listing")
     if annual_rent <= 0:
         raise ValidationAppError("Invalid rent amount")
     fee = rental_platform_fee(annual_rent)
@@ -87,6 +89,8 @@ async def pay_rent_request(
         raise ConflictError("This listing is no longer available")
     if prop.status == "rented" or prop.rented_at is not None:
         raise ConflictError("This property is already rented")
+    if prop.status != STATUS_PUBLISHED:
+        raise ConflictError("Rent can only be paid for a published listing")
 
     provider = get_payment_provider()
     reference = f"rent-{uuid.uuid4()}"

@@ -284,6 +284,13 @@ def _can_edit_property(prop: Property, user: User) -> bool:
     )
 
 
+def _can_view_property(prop: Property, user: User) -> bool:
+    """Owner, listing agent, admin, and the student who rented it."""
+    if _can_edit_property(prop, user):
+        return True
+    return prop.status == "rented" and prop.rented_by_user_id == user.id
+
+
 async def _property_for_edit(
     db: AsyncSession, property_id: str, user: User
 ) -> Property:
@@ -520,12 +527,13 @@ async def get_property(
     if not prop or _is_deleted(prop):
         raise NotFoundError("Property not found")
     if prop.status != PUBLIC_LISTING_STATUS:
-        # Drafts, unpublished, and rented listings are visible to the owner,
-        # the listing agent, and an admin. Everyone else gets 404.
+        # Drafts and unpublished listings are visible to the owner, the
+        # listing agent, and an admin. A rented listing is also visible to
+        # the student who paid. It still stays out of public search.
         if authorization is None:
             raise NotFoundError("Property not found")
         user = await get_current_user(authorization=authorization, db=db)
-        if not _can_edit_property(prop, user):
+        if not _can_view_property(prop, user):
             raise NotFoundError("Property not found")
     return await serialize_property(db, prop)
 

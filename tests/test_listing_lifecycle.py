@@ -11,6 +11,7 @@ from pathlib import Path
 from app.database.session import get_session_factory
 from app.integrations.storage.factory import get_storage_provider
 from app.integrations.storage.local import object_path, save_local_upload
+from app.models.property import Property
 from app.models.user import User
 from app.services.property_status import mark_property_rented
 
@@ -390,6 +391,21 @@ def test_public_visibility_by_status(client):
             ).status_code
             == 404
         )
+    # The student who paid can open the rented listing. It stays out of search.
+    renter_view = client.get(
+        f"/api/v1/properties/{rented['id']}", headers=_headers(student_token)
+    )
+    assert renter_view.status_code == 200, renter_view.text
+    assert renter_view.json()["status"] == "rented"
+    assert renter_view.json()["rented_by_user_id"] == student_id
+    stranger_token, _ = _register(client, "student")
+    assert (
+        client.get(
+            f"/api/v1/properties/{rented['id']}", headers=_headers(stranger_token)
+        ).status_code
+        == 404
+    )
+    assert rented["id"] not in _ids(client.get("/api/v1/properties", params=params))
     for visible in (draft, unpublished, rented):
         resp = client.get(f"/api/v1/properties/{visible['id']}", headers=_headers(token))
         assert resp.status_code == 200
@@ -504,6 +520,86 @@ def test_image_delete_cover_and_reorder(client, monkeypatch):
         f"/api/v1/properties/{pid}/images/{image_a['id']}",
         headers=_headers(token),
     ).status_code == 404
+
+
+async def _set_listing_status(property_id: str, status: str) -> None:
+    factory = get_session_factory()
+    async with factory() as db:
+        prop = await db.get(Property, property_id)
+        assert prop is not None
+        prop.status = status
+        await db.commit()
+
+
+def test_rent_requires_a_published_listing(client):
+    landlord_token, _ = _register(client, "landlord")
+    student_token, student_id = _register(client, "student")
+    draft = _create(client, landlord_token, title="Draft cannot take rent")
+    unpublished = _create(client, landlord_token, title="Hidden cannot take rent")
+    _publish(client, landlord_token, unpublished["id"])
+    assert client.post(
+        f"/api/v1/properties/{unpublished['id']}/unpublish",
+        headers=_headers(landlord_token),
+    ).status_code == 200
+
+    for prop in (draft, unpublished):
+        resp = client.post(
+            "/api/v1/payments/rent-requests",
+            json={
+                "property_id": prop["id"],
+                "to_user_id": student_id,
+                "annual_rent": 800_000,
+                "period_start": "2026-01-01",
+                "period_end": "2026-12-31",
+                "due_date": "2026-01-15",
+            },
+            headers=_headers(landlord_token),
+        )
+        assert resp.status_code == 409, resp.text
+        assert "published" in resp.json()["error"]["message"]
+        assert (
+            client.get(
+                f"/api/v1/properties/{prop['id']}", headers=_headers(landlord_token)
+            ).json()["status"]
+            != "rented"
+        )
+
+    # A request made while the listing is live cannot be paid after it is
+    # taken down, and cannot be paid if it is still a draft.
+    live = _create(client, landlord_token, title="Must stay published to pay")
+    _publish(client, landlord_token, live["id"])
+    request = _rent_request(client, landlord_token, live["id"], student_id)
+    assert client.post(
+        f"/api/v1/properties/{live['id']}/unpublish",
+        headers=_headers(landlord_token),
+    ).status_code == 200
+    unpaid = client.post(
+        f"/api/v1/payments/rent-requests/{request['id']}/pay",
+        headers=_headers(student_token),
+    )
+    assert unpaid.status_code == 409, unpaid.text
+    assert "published" in unpaid.json()["error"]["message"]
+    assert (
+        client.get(
+            f"/api/v1/properties/{live['id']}", headers=_headers(landlord_token)
+        ).json()["status"]
+        == "unpublished"
+    )
+    assert _rented_notes(client, landlord_token) == []
+
+    client.portal.call(_set_listing_status, live["id"], "draft")
+    still_unpaid = client.post(
+        f"/api/v1/payments/rent-requests/{request['id']}/pay",
+        headers=_headers(student_token),
+    )
+    assert still_unpaid.status_code == 409, still_unpaid.text
+    assert "published" in still_unpaid.json()["error"]["message"]
+    body = client.get(
+        f"/api/v1/properties/{live['id']}", headers=_headers(landlord_token)
+    ).json()
+    assert body["status"] == "draft"
+    assert body["rented_by_user_id"] is None
+    assert _rented_notes(client, landlord_token) == []
 
 
 def test_rent_payment_marks_property_rented_once(client):
