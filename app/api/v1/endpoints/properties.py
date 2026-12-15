@@ -1,9 +1,11 @@
 import json
+import math
 from datetime import datetime, timezone
+from decimal import Decimal
 
 from fastapi import APIRouter, Depends, Header, Query
-from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import func, select, update
+from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
+from sqlalchemy import case, func, literal, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user, require_roles
@@ -16,16 +18,46 @@ from app.models.user import User
 
 router = APIRouter(prefix="/properties", tags=["properties"])
 
+# Mean Earth radius. Same constant the haversine filter uses.
+_EARTH_RADIUS_KM = 6371.0
+# Slightly under 111 km/degree so the index prefilter never drops a point
+# the haversine circle would have kept.
+_KM_PER_DEGREE = 110.0
+_MAX_RADIUS_KM = 20_000.0
+
+
+def _blank_to_none(value: str | None) -> str | None:
+    if value is None:
+        return None
+    stripped = value.strip()
+    return stripped or None
+
+
+def _finite_coordinate(value: float | None, info: ValidationInfo) -> float | None:
+    if value is None:
+        return None
+    if not math.isfinite(value):
+        raise ValueError(f"{info.field_name} must be a finite number")
+    return value
+
+
+def _require_coordinate_pair(latitude: float | None, longitude: float | None) -> None:
+    if (latitude is None) != (longitude is None):
+        raise ValueError("latitude and longitude must both be set or both be null")
+
 
 class PropertyCreate(BaseModel):
     title: str = Field(min_length=3, max_length=300)
     description: str | None = None
     property_type: str
     state: str
+    city: str | None = Field(default=None, max_length=128)
     area: str
     address_line: str | None = None
-    latitude: float | None = None
-    longitude: float | None = None
+    formatted_address: str | None = Field(default=None, max_length=500)
+    google_place_id: str | None = Field(default=None, max_length=512)
+    latitude: float | None = Field(default=None, ge=-90, le=90)
+    longitude: float | None = Field(default=None, ge=-180, le=180)
     rent_amount: int = Field(gt=0)
     rent_frequency: str = "annually"
     bedrooms: int | None = None
@@ -33,6 +65,21 @@ class PropertyCreate(BaseModel):
     # Additive: same field PropertyUpdate already accepted, so a listing can be
     # created with its amenities in one round-trip (no schema change).
     amenities: list[str] | None = None
+
+    @field_validator("latitude", "longitude")
+    @classmethod
+    def _finite_lat_lng(cls, value: float | None, info: ValidationInfo) -> float | None:
+        return _finite_coordinate(value, info)
+
+    @field_validator("city", "formatted_address", "google_place_id")
+    @classmethod
+    def _strip_location_text(cls, value: str | None) -> str | None:
+        return _blank_to_none(value)
+
+    @model_validator(mode="after")
+    def _coordinates_both_or_neither(self) -> "PropertyCreate":
+        _require_coordinate_pair(self.latitude, self.longitude)
+        return self
 
 
 class PropertyUpdate(BaseModel):
@@ -42,15 +89,37 @@ class PropertyUpdate(BaseModel):
     description: str | None = None
     property_type: str | None = None
     state: str | None = None
+    city: str | None = Field(default=None, max_length=128)
     area: str | None = None
     address_line: str | None = None
-    latitude: float | None = None
-    longitude: float | None = None
+    formatted_address: str | None = Field(default=None, max_length=500)
+    google_place_id: str | None = Field(default=None, max_length=512)
+    latitude: float | None = Field(default=None, ge=-90, le=90)
+    longitude: float | None = Field(default=None, ge=-180, le=180)
     rent_amount: int | None = Field(default=None, gt=0)
     rent_frequency: str | None = None
     bedrooms: int | None = None
     bathrooms: int | None = None
     amenities: list[str] | None = None
+
+    @field_validator("latitude", "longitude")
+    @classmethod
+    def _finite_lat_lng(cls, value: float | None, info: ValidationInfo) -> float | None:
+        return _finite_coordinate(value, info)
+
+    @field_validator("city", "formatted_address", "google_place_id")
+    @classmethod
+    def _strip_location_text(cls, value: str | None) -> str | None:
+        return _blank_to_none(value)
+
+    @model_validator(mode="after")
+    def _coordinates_both_or_neither_when_both_sent(self) -> "PropertyUpdate":
+        # A patch may change one side when the stored row already has the other.
+        # The endpoint checks the merged pair. If both keys are in this payload,
+        # they still have to be a pair (two numbers, or two nulls).
+        if "latitude" in self.model_fields_set and "longitude" in self.model_fields_set:
+            _require_coordinate_pair(self.latitude, self.longitude)
+        return self
 
 
 class PropertyImageOut(BaseModel):
@@ -68,11 +137,16 @@ class PropertyPublic(BaseModel):
     property_type: str
     status: str
     state: str
+    city: str | None = None
     area: str
     rent_amount: int
     rent_frequency: str
     latitude: float | None
     longitude: float | None
+    formatted_address: str | None = None
+    google_place_id: str | None = None
+    # Set only when the list was filtered with lat, lng, and radius_km.
+    distance_km: float | None = None
     verification_status: str
     description: str | None = None
     address_line: str | None = None
@@ -96,6 +170,106 @@ class PropertyPublic(BaseModel):
         return v
 
 
+def _json_coord(value: Decimal | float | None) -> float | None:
+    if value is None:
+        return None
+    return round(float(value), 7)
+
+
+def _parse_bbox(
+    min_lat: float | None,
+    max_lat: float | None,
+    min_lng: float | None,
+    max_lng: float | None,
+) -> tuple[float, float, float, float] | None:
+    values = (min_lat, max_lat, min_lng, max_lng)
+    if all(value is None for value in values):
+        return None
+    if any(value is None for value in values):
+        raise ValidationAppError(
+            "min_lat, max_lat, min_lng, and max_lng must be provided together"
+        )
+    assert min_lat is not None and max_lat is not None
+    assert min_lng is not None and max_lng is not None
+    if min_lat > max_lat:
+        raise ValidationAppError("min_lat must be less than or equal to max_lat")
+    if min_lng > max_lng:
+        raise ValidationAppError("min_lng must be less than or equal to max_lng")
+    return (min_lat, max_lat, min_lng, max_lng)
+
+
+def _parse_near(
+    lat: float | None,
+    lng: float | None,
+    radius_km: float | None,
+) -> tuple[float, float, float] | None:
+    values = (lat, lng, radius_km)
+    if all(value is None for value in values):
+        return None
+    if any(value is None for value in values):
+        raise ValidationAppError("lat, lng, and radius_km must be provided together")
+    assert lat is not None and lng is not None and radius_km is not None
+    return (lat, lng, radius_km)
+
+
+def _haversine_km(lat: float, lng: float):
+    """Great-circle distance in kilometres from (lat, lng) to each row.
+
+    Plain SQL (sin/cos/asin/sqrt/radians). No PostGIS. The argument of asin is
+    clamped to [0, 1] so float rounding cannot throw a domain error.
+    """
+    lat1 = func.radians(literal(lat))
+    lng1 = func.radians(literal(lng))
+    lat2 = func.radians(Property.latitude)
+    lng2 = func.radians(Property.longitude)
+    dlat = lat2 - lat1
+    dlng = lng2 - lng1
+    half_chord = (
+        func.sin(dlat / 2) * func.sin(dlat / 2)
+        + func.cos(lat1) * func.cos(lat2) * func.sin(dlng / 2) * func.sin(dlng / 2)
+    )
+    clamped = case(
+        (half_chord > 1, literal(1.0)),
+        (half_chord < 0, literal(0.0)),
+        else_=half_chord,
+    )
+    return literal(_EARTH_RADIUS_KM * 2) * func.asin(func.sqrt(clamped))
+
+
+def _radius_prefilter(lat: float, lng: float, radius_km: float) -> list:
+    """Latitude/longitude window that contains the search circle.
+
+    Lets the (latitude, longitude) index discard distant rows before the
+    haversine expression runs. Skips the longitude window when it would cross
+    the antimeridian; the haversine predicate still applies.
+    """
+    lat_pad = (radius_km / _KM_PER_DEGREE) * 1.01
+    cos_lat = math.cos(math.radians(lat))
+    lng_pad = (radius_km / (_KM_PER_DEGREE * max(abs(cos_lat), 0.01))) * 1.01
+    clauses = [
+        Property.latitude >= max(-90.0, lat - lat_pad),
+        Property.latitude <= min(90.0, lat + lat_pad),
+    ]
+    lng_min = lng - lng_pad
+    lng_max = lng + lng_pad
+    if lng_min >= -180.0 and lng_max <= 180.0:
+        clauses.append(Property.longitude >= lng_min)
+        clauses.append(Property.longitude <= lng_max)
+    return clauses
+
+
+def _ensure_stored_coordinate_pair(prop: Property, data: dict) -> None:
+    """Reject a patch that would leave exactly one of lat/lng set."""
+    if "latitude" not in data and "longitude" not in data:
+        return
+    lat = data["latitude"] if "latitude" in data else prop.latitude
+    lng = data["longitude"] if "longitude" in data else prop.longitude
+    if (lat is None) != (lng is None):
+        raise ValidationAppError(
+            "latitude and longitude must both be set or both be null"
+        )
+
+
 def _parse_amenities(raw: str | None) -> list[str] | None:
     """Parse amenities_json tolerantly: null/invalid/non-list → None."""
     if raw is None:
@@ -109,7 +283,12 @@ def _parse_amenities(raw: str | None) -> list[str] | None:
     return [item if isinstance(item, str) else str(item) for item in parsed]
 
 
-async def serialize_property(db: AsyncSession, prop: Property) -> dict:
+async def serialize_property(
+    db: AsyncSession,
+    prop: Property,
+    *,
+    distance_km: float | None = None,
+) -> dict:
     """Build the PropertyPublic dict for a property (incl. computed fields)."""
     settings = get_settings()
     images_result = await db.execute(
@@ -151,11 +330,15 @@ async def serialize_property(db: AsyncSession, prop: Property) -> dict:
         "property_type": prop.property_type,
         "status": prop.status,
         "state": prop.state,
+        "city": prop.city,
         "area": prop.area,
         "rent_amount": prop.rent_amount,
         "rent_frequency": prop.rent_frequency,
-        "latitude": prop.latitude,
-        "longitude": prop.longitude,
+        "latitude": _json_coord(prop.latitude),
+        "longitude": _json_coord(prop.longitude),
+        "formatted_address": prop.formatted_address,
+        "google_place_id": prop.google_place_id,
+        "distance_km": None if distance_km is None else round(float(distance_km), 3),
         "verification_status": prop.verification_status,
         "description": prop.description,
         "address_line": prop.address_line,
@@ -178,9 +361,38 @@ async def list_properties(
     status: str = "published",
     limit: int = Query(default=50, le=100),
     mine: bool = False,
+    min_lat: float | None = Query(default=None, ge=-90, le=90),
+    max_lat: float | None = Query(default=None, ge=-90, le=90),
+    min_lng: float | None = Query(default=None, ge=-180, le=180),
+    max_lng: float | None = Query(default=None, ge=-180, le=180),
+    lat: float | None = Query(
+        default=None,
+        ge=-90,
+        le=90,
+        description="Near-search latitude. Provide together with lng and radius_km.",
+    ),
+    lng: float | None = Query(
+        default=None,
+        ge=-180,
+        le=180,
+        description="Near-search longitude. Provide together with lat and radius_km.",
+    ),
+    radius_km: float | None = Query(
+        default=None,
+        gt=0,
+        le=_MAX_RADIUS_KM,
+        description="Near-search radius in kilometres. Provide together with lat and lng.",
+    ),
     authorization: str | None = Header(default=None),
 ) -> list[dict]:
-    q = select(Property).where(Property.status == status)
+    bbox = _parse_bbox(min_lat, max_lat, min_lng, max_lng)
+    near = _parse_near(lat, lng, radius_km)
+    distance = _haversine_km(near[0], near[1]) if near is not None else None
+    if distance is not None:
+        q = select(Property, distance.label("distance_km"))
+    else:
+        q = select(Property)
+    q = q.where(Property.status == status)
     if state:
         q = q.where(Property.state == state)
     if area:
@@ -190,7 +402,33 @@ async def list_properties(
         q = q.where(
             (Property.owner_user_id == user.id) | (Property.agent_user_id == user.id)
         )
-    result = await db.execute(q.order_by(Property.created_at.desc()).limit(limit))
+    if bbox is not None:
+        south, north, west, east = bbox
+        q = q.where(
+            Property.latitude.is_not(None),
+            Property.longitude.is_not(None),
+            Property.latitude >= south,
+            Property.latitude <= north,
+            Property.longitude >= west,
+            Property.longitude <= east,
+        )
+    if near is not None and distance is not None:
+        origin_lat, origin_lng, radius = near
+        q = q.where(
+            Property.latitude.is_not(None),
+            Property.longitude.is_not(None),
+            *_radius_prefilter(origin_lat, origin_lng, radius),
+            distance <= radius,
+        )
+        q = q.order_by(distance.asc(), Property.created_at.desc())
+    else:
+        q = q.order_by(Property.created_at.desc())
+    result = await db.execute(q.limit(limit))
+    if near is not None:
+        return [
+            await serialize_property(db, prop, distance_km=float(dist))
+            for prop, dist in result.all()
+        ]
     props = list(result.scalars().all())
     return [await serialize_property(db, prop) for prop in props]
 
@@ -232,8 +470,11 @@ async def create_property(
         property_type=body.property_type,
         status="draft",
         state=body.state,
+        city=body.city,
         area=body.area,
         address_line=body.address_line,
+        formatted_address=body.formatted_address,
+        google_place_id=body.google_place_id,
         latitude=body.latitude,
         longitude=body.longitude,
         rent_amount=body.rent_amount,
@@ -271,6 +512,7 @@ async def update_property(
     if "amenities" in data:
         amenities = data.pop("amenities")
         prop.amenities_json = json.dumps(amenities) if amenities is not None else None
+    _ensure_stored_coordinate_pair(prop, data)
     # Note: status / verification_status / published_at are never editable here —
     # editing a listing must not restart verification.
     for name, value in data.items():

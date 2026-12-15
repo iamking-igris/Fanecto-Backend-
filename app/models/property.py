@@ -2,8 +2,19 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
+from decimal import Decimal
 
-from sqlalchemy import DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint, func
+from sqlalchemy import (
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    Numeric,
+    String,
+    Text,
+    UniqueConstraint,
+    func,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database.base import Base
@@ -15,6 +26,9 @@ def _uuid() -> str:
 
 class Property(Base):
     __tablename__ = "properties"
+    __table_args__ = (
+        Index("ix_properties_latitude_longitude", "latitude", "longitude"),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
     owner_user_id: Mapped[str] = mapped_column(String(36), index=True, nullable=False)
@@ -24,10 +38,18 @@ class Property(Base):
     property_type: Mapped[str] = mapped_column(String(64), nullable=False)
     status: Mapped[str] = mapped_column(String(32), default="draft", index=True)
     state: Mapped[str] = mapped_column(String(64), nullable=False)
+    # Town/city label from the listing wizard. Distinct from `state`
+    # (Abuja is the city, FCT is the state). Nullable for rows created
+    # before this column existed.
+    city: Mapped[str | None] = mapped_column(String(128), nullable=True)
     area: Mapped[str] = mapped_column(String(128), nullable=False)
     address_line: Mapped[str | None] = mapped_column(String(500), nullable=True)
-    latitude: Mapped[float | None] = mapped_column(Float, nullable=True)
-    longitude: Mapped[float | None] = mapped_column(Float, nullable=True)
+    # Google's canonical address. The landlord's typed text stays in address_line.
+    formatted_address: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    google_place_id: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    # ~1 cm at the equator. 3 digits before the decimal cover ±180.
+    latitude: Mapped[Decimal | None] = mapped_column(Numeric(10, 7), nullable=True)
+    longitude: Mapped[Decimal | None] = mapped_column(Numeric(10, 7), nullable=True)
     rent_amount: Mapped[int] = mapped_column(Integer, nullable=False)  # NGN integer
     rent_frequency: Mapped[str] = mapped_column(String(32), default="annually")
     bedrooms: Mapped[int | None] = mapped_column(Integer, nullable=True)
