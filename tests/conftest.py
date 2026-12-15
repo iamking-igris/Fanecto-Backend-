@@ -23,3 +23,19 @@ def client():
     """A TestClient with application lifespan (schema creation) active."""
     with TestClient(app) as test_client:
         yield test_client
+
+
+@pytest.fixture(autouse=True)
+def _reset_cached_settings():
+    """Drop cached settings after each test.
+
+    Storage tests toggle R2 environment variables. Clearing the cache on the
+    way out, after monkeypatch has restored the environment, keeps later
+    tests on local storage.
+    """
+    yield
+    from app.core.config import get_settings
+    from app.integrations.storage.factory import clear_storage_provider_cache
+
+    get_settings.cache_clear()
+    clear_storage_provider_cache()

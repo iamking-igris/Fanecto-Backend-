@@ -9,9 +9,9 @@ from sqlalchemy import case, func, literal, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user, require_roles
-from app.core.config import get_settings
 from app.core.exceptions import ForbiddenError, NotFoundError, ValidationAppError
 from app.database.session import get_db
+from app.integrations.storage.factory import stored_object_url
 from app.models.property import Property, PropertyImage, SavedProperty
 from app.models.inspection import Inspection
 from app.models.user import User
@@ -290,7 +290,6 @@ async def serialize_property(
     distance_km: float | None = None,
 ) -> dict:
     """Build the PropertyPublic dict for a property (incl. computed fields)."""
-    settings = get_settings()
     images_result = await db.execute(
         select(PropertyImage)
         .where(PropertyImage.property_id == prop.id)
@@ -299,7 +298,7 @@ async def serialize_property(
     images = [
         {
             "id": img.id,
-            "url": f"{settings.backend_url}/api/v1/files/{img.object_key}",
+            "url": stored_object_url(img.object_key),
             "is_cover": img.is_cover,
             "sort_order": img.sort_order,
         }
@@ -663,10 +662,9 @@ async def attach_property_image(
     )
     db.add(image)
     await db.flush()
-    settings = get_settings()
     return {
         "id": image.id,
-        "url": f"{settings.backend_url}/api/v1/files/{body.object_key}",
+        "url": stored_object_url(body.object_key),
         "is_cover": image.is_cover,
         "sort_order": image.sort_order,
     }

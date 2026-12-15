@@ -31,7 +31,7 @@ uvicorn app.main:app --reload --port 8000
 | Rent payment requests | Ready |
 | Notifications / support | Ready |
 | Admin (users, verify, activate inspector) | Ready |
-| Uploads | Local until `R2_*` filled |
+| Uploads | Local disk, or Cloudflare R2 when `R2_*` is set |
 | Payments | Mock until `PAYMENT_*` filled |
 
 ## Product rules (server-side)
@@ -42,6 +42,51 @@ uvicorn app.main:app --reload --port 8000
 - Chat after inspection payment only
 - Quote accept/decline only (no counter-offer)
 - Landlord/agent access authorization required
+
+## Uploads and Cloudflare R2
+
+The browser asks for a slot, PUTs the bytes straight to storage, then confirms the object.
+
+1. `POST /api/v1/uploads/presign` with `purpose` and `content_type`.
+2. `PUT` the bytes to `upload_url` with `required_headers` (the R2 signature includes `Content-Type`).
+3. `POST /api/v1/uploads/complete` with `key` and `purpose`.
+4. For a private object, `GET /api/v1/uploads/url?key=...` returns a short-lived read URL.
+
+`key` and `object_key` are the same. `headers` and `required_headers` are the same. `method` is `PUT`. Public purposes include `public_url`. With R2 that is `{R2_PUBLIC_BASE_URL}/{key}`. In local development it is `{BACKEND_URL}/api/v1/files/{key}`.
+
+The factory uses R2 when `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, both bucket names, and either `R2_ACCOUNT_ID` or `R2_ENDPOINT_URL` are set. Otherwise it keeps local storage under `/tmp/fanecto_storage` (lost on every Render redeploy). `R2_PUBLIC_BASE_URL` is required before a public upload is issued. Set the values in the host environment. Do not commit them.
+
+| Purpose | Bucket | Max | Content types |
+|---------|--------|-----|----------------|
+| `property_image` | public | 10 MB | jpeg, png, webp |
+| `avatar` | public | 10 MB | jpeg, png, webp |
+| `roommate_photo` | public | 10 MB | jpeg, png, webp |
+| `id_document` | private | 20 MB | jpeg, png, webp, pdf |
+| `inspection_photo` | private | 10 MB | jpeg, png, webp |
+| `inspection_video` | private | 100 MB | mp4, webm, quicktime |
+| `chat_attachment` | private | 25 MB | jpeg, png, webp, gif, pdf, mp4, webm, mp3, m4a |
+
+Sizes are `N × 1024 × 1024` bytes. The server picks the object key (`{purpose}/{user_id}/{uuid}.{ext}`) and ignores any client filename. Presigned PUTs expire after 15 minutes. Private GET links expire after 5 minutes. On R2, size and content type are checked by `HEAD` in `/uploads/complete`, not by the signature. Local `PUT /api/v1/uploads/local/{key}` and `GET /api/v1/files/{key}` stay in place for development. A local PUT with no `X-Max-Bytes` header is still capped at 5 MB.
+
+Put this CORS policy on both R2 buckets so the browser can `PUT` from the app:
+
+```json
+[
+  {
+    "AllowedOrigins": [
+      "https://fanecto.vercel.app",
+      "http://localhost:8080",
+      "http://localhost:3000"
+    ],
+    "AllowedMethods": ["GET", "PUT", "HEAD"],
+    "AllowedHeaders": ["Content-Type"],
+    "ExposeHeaders": ["ETag"],
+    "MaxAgeSeconds": 3600
+  }
+]
+```
+
+When the provider is `r2`, send only `Content-Type` on the storage PUT. `X-Max-Bytes` is a local-storage header and is not part of the bucket CORS policy.
 
 ## Tests
 

@@ -11,6 +11,21 @@ class UploadSlot:
     public_url: str | None
     expires_in_seconds: int
     headers: dict[str, str]
+    method: str = "PUT"
+
+
+@dataclass(frozen=True)
+class ObjectStat:
+    size: int
+    content_type: str | None
+
+
+class StorageError(Exception):
+    """The object store could not complete a request. Message is safe to show."""
+
+    def __init__(self, message: str = "Object storage request failed") -> None:
+        super().__init__(message)
+        self.message = message
 
 
 class StorageProvider(ABC):
@@ -33,9 +48,15 @@ class StorageProvider(ABC):
         *,
         object_key: str,
         expires_in_seconds: int = 300,
+        public: bool = False,
     ) -> str:
         raise NotImplementedError
 
     @abstractmethod
-    async def delete_object(self, *, object_key: str) -> None:
+    async def stat_object(self, *, object_key: str, public: bool) -> ObjectStat | None:
+        """Return size and content type, or None when the object is missing."""
+        raise NotImplementedError
+
+    @abstractmethod
+    async def delete_object(self, *, object_key: str, public: bool = False) -> None:
         raise NotImplementedError
