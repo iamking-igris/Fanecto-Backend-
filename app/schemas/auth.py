@@ -2,13 +2,13 @@ from __future__ import annotations
 
 from pydantic import BaseModel, EmailStr, Field, model_validator
 
-from app.core.config import get_settings
+from app.integrations.storage.factory import stored_object_url
 
 
 def _avatar_url(object_key: str | None) -> str | None:
     if not object_key:
         return None
-    return f"{get_settings().backend_url}/api/v1/files/{object_key}"
+    return stored_object_url(object_key)
 
 
 class RegisterRequest(BaseModel):

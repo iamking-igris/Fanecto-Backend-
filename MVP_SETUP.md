@@ -67,7 +67,7 @@ Suggested order to replace Zustand mocks:
 |---------|------------------|------------------------|
 | Neon Postgres | `DATABASE_URL` | SQLite file |
 | Google OAuth | `GOOGLE_CLIENT_*` | Email/password only |
-| Cloudflare R2 | `R2_*` | Local filesystem storage |
+| Cloudflare R2 | `R2_*` | Local filesystem storage until the key, secret, buckets, and account id or endpoint are set. Public objects also need `R2_PUBLIC_BASE_URL`. Bucket CORS is in the README. |
 | Paystack / Flutterwave | `PAYMENT_*` | Mock capture (dev only) |
 | Email | `EMAIL_*` | Console log |
 
