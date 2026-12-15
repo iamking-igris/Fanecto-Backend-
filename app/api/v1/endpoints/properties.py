@@ -1,4 +1,5 @@
 import json
+import logging
 import math
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -9,12 +10,19 @@ from sqlalchemy import case, func, literal, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user, require_roles
-from app.core.exceptions import ForbiddenError, NotFoundError, ValidationAppError
+from app.core.exceptions import ConflictError, ForbiddenError, NotFoundError, ValidationAppError
 from app.database.session import get_db
-from app.integrations.storage.factory import stored_object_url
+from app.integrations.storage.factory import get_storage_provider, stored_object_url
+from app.integrations.storage.purposes import PUBLIC_PURPOSES
 from app.models.property import Property, PropertyImage, SavedProperty
 from app.models.inspection import Inspection
 from app.models.user import User
+from app.services.property_status import (
+    PUBLIC_LISTING_STATUS,
+    has_active_paid_rental,
+)
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/properties", tags=["properties"])
 
@@ -159,10 +167,16 @@ class PropertyPublic(BaseModel):
     last_inspected_at: str | None = None
     created_at: str
     published_at: str | None = None
+    # Current tenancy. Null once the landlord relists, and on listings that
+    # have never been rented. deleted_at is null on every listing this schema
+    # returns; a deleted row is not serialized.
+    rented_by_user_id: str | None = None
+    rented_at: str | None = None
+    deleted_at: str | None = None
 
     model_config = {"from_attributes": True}
 
-    @field_validator("created_at", "published_at", mode="before")
+    @field_validator("created_at", "published_at", "rented_at", "deleted_at", mode="before")
     @classmethod
     def _isoformat_datetimes(cls, v: object) -> object:
         if isinstance(v, datetime):
@@ -258,6 +272,30 @@ def _radius_prefilter(lat: float, lng: float, radius_km: float) -> list:
     return clauses
 
 
+def _is_deleted(prop: Property) -> bool:
+    return prop.status == "deleted" or prop.deleted_at is not None
+
+
+def _can_edit_property(prop: Property, user: User) -> bool:
+    return (
+        user.role == "admin"
+        or prop.owner_user_id == user.id
+        or prop.agent_user_id == user.id
+    )
+
+
+async def _property_for_edit(
+    db: AsyncSession, property_id: str, user: User
+) -> Property:
+    """Owner, listing agent, or admin. Deleted rows are hidden (404)."""
+    prop = await db.get(Property, property_id)
+    if prop is None or _is_deleted(prop):
+        raise NotFoundError("Property not found")
+    if not _can_edit_property(prop, user):
+        raise ForbiddenError("Not your property")
+    return prop
+
+
 def _ensure_stored_coordinate_pair(prop: Property, data: dict) -> None:
     """Reject a patch that would leave exactly one of lat/lng set."""
     if "latitude" not in data and "longitude" not in data:
@@ -349,6 +387,9 @@ async def serialize_property(
         "last_inspected_at": inspected_at.isoformat() if inspected_at else None,
         "created_at": created_at.isoformat(),
         "published_at": prop.published_at.isoformat() if prop.published_at else None,
+        "rented_by_user_id": prop.rented_by_user_id,
+        "rented_at": prop.rented_at.isoformat() if prop.rented_at else None,
+        "deleted_at": prop.deleted_at.isoformat() if prop.deleted_at else None,
     }
 
 
@@ -357,7 +398,13 @@ async def list_properties(
     db: AsyncSession = Depends(get_db),
     state: str | None = None,
     area: str | None = None,
-    status: str = "published",
+    status: str | None = Query(
+        default=None,
+        description=(
+            "With mine=true, limit to this status. Deleted is never returned. "
+            "Public lists ignore this and only return published listings."
+        ),
+    ),
     limit: int = Query(default=50, le=100),
     mine: bool = False,
     min_lat: float | None = Query(default=None, ge=-90, le=90),
@@ -386,21 +433,33 @@ async def list_properties(
 ) -> list[dict]:
     bbox = _parse_bbox(min_lat, max_lat, min_lng, max_lng)
     near = _parse_near(lat, lng, radius_km)
+    # Draft, unpublished, rented, and deleted never appear in public search,
+    # including geo. Asking for another status returns an empty page rather
+    # than those rows.
+    if not mine and status not in (None, PUBLIC_LISTING_STATUS):
+        return []
     distance = _haversine_km(near[0], near[1]) if near is not None else None
     if distance is not None:
         q = select(Property, distance.label("distance_km"))
     else:
         q = select(Property)
-    q = q.where(Property.status == status)
-    if state:
-        q = q.where(Property.state == state)
-    if area:
-        q = q.where(Property.area == area)
     if mine:
         user = await get_current_user(authorization=authorization, db=db)
         q = q.where(
             (Property.owner_user_id == user.id) | (Property.agent_user_id == user.id)
         )
+        q = q.where(Property.deleted_at.is_(None), Property.status != "deleted")
+        if status is not None:
+            q = q.where(Property.status == status)
+    else:
+        q = q.where(
+            Property.status == PUBLIC_LISTING_STATUS,
+            Property.deleted_at.is_(None),
+        )
+    if state:
+        q = q.where(Property.state == state)
+    if area:
+        q = q.where(Property.area == area)
     if bbox is not None:
         south, north, west, east = bbox
         q = q.where(
@@ -440,7 +499,11 @@ async def list_saved_properties(
     result = await db.execute(
         select(Property)
         .join(SavedProperty, SavedProperty.property_id == Property.id)
-        .where(SavedProperty.user_id == user.id)
+        .where(
+            SavedProperty.user_id == user.id,
+            Property.deleted_at.is_(None),
+            Property.status != "deleted",
+        )
         .order_by(SavedProperty.created_at.desc())
     )
     props = list(result.scalars().all())
@@ -448,10 +511,22 @@ async def list_saved_properties(
 
 
 @router.get("/{property_id}", response_model=PropertyPublic)
-async def get_property(property_id: str, db: AsyncSession = Depends(get_db)) -> dict:
+async def get_property(
+    property_id: str,
+    db: AsyncSession = Depends(get_db),
+    authorization: str | None = Header(default=None),
+) -> dict:
     prop = await db.get(Property, property_id)
-    if not prop:
+    if not prop or _is_deleted(prop):
         raise NotFoundError("Property not found")
+    if prop.status != PUBLIC_LISTING_STATUS:
+        # Drafts, unpublished, and rented listings are visible to the owner,
+        # the listing agent, and an admin. Everyone else gets 404.
+        if authorization is None:
+            raise NotFoundError("Property not found")
+        user = await get_current_user(authorization=authorization, db=db)
+        if not _can_edit_property(prop, user):
+            raise NotFoundError("Property not found")
     return await serialize_property(db, prop)
 
 
@@ -498,11 +573,7 @@ async def update_property(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(require_roles("landlord", "agent")),
 ) -> dict:
-    prop = await db.get(Property, property_id)
-    if not prop:
-        raise NotFoundError("Property not found")
-    if user.role != "admin" and prop.owner_user_id != user.id and prop.agent_user_id != user.id:
-        raise ForbiddenError("Not your property")
+    prop = await _property_for_edit(db, property_id, user)
     data = body.model_dump(exclude_unset=True)
     # Columns that must never be null if provided
     for name in ("title", "property_type", "state", "area", "rent_amount"):
@@ -526,18 +597,74 @@ async def publish_property(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(require_roles("landlord", "agent", "admin")),
 ) -> dict:
-    prop = await db.get(Property, property_id)
-    if not prop:
-        raise NotFoundError("Property not found")
-    if user.role != "admin" and prop.owner_user_id != user.id and prop.agent_user_id != user.id:
-        raise ForbiddenError("Not your property")
+    prop = await _property_for_edit(db, property_id, user)
     # Product rule: verification required for initial publication — enforce when verification workflow live
     if prop.verification_status not in {"verified", "unverified"} and user.role != "admin":
         raise ValidationAppError("Property not eligible for publication")
+    if prop.status not in {"draft", "unpublished", "rented", "published"}:
+        raise ConflictError("This listing cannot be published")
+    previous = prop.status
+    # Relisting ends the active tenancy. The paid rent request stays in the ledger.
+    if previous == "rented":
+        prop.rented_by_user_id = None
+        prop.rented_at = None
     prop.status = "published"
-    prop.published_at = datetime.now(timezone.utc)
+    if previous != "published":
+        prop.published_at = datetime.now(timezone.utc)
     await db.flush()
     return await serialize_property(db, prop)
+
+
+@router.post("/{property_id}/unpublish", response_model=PropertyPublic)
+async def unpublish_property(
+    property_id: str,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(require_roles("landlord", "agent", "admin")),
+) -> dict:
+    """Take a published listing off the public market. Idempotent."""
+    prop = await _property_for_edit(db, property_id, user)
+    if prop.status == "unpublished":
+        return await serialize_property(db, prop)
+    if prop.status == "rented":
+        raise ConflictError("A rented listing stays off the market until you relist it")
+    if prop.status != "published":
+        raise ConflictError("Only a published listing can be unpublished")
+    prop.status = "unpublished"
+    await db.flush()
+    return await serialize_property(db, prop)
+
+
+class PropertyDeleted(BaseModel):
+    id: str
+    status: str
+    deleted_at: str
+
+
+@router.delete("/{property_id}", response_model=PropertyDeleted)
+async def delete_property(
+    property_id: str,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(require_roles("landlord", "agent", "admin")),
+) -> dict:
+    """Soft-delete a listing. Hidden everywhere, including ?mine=true.
+
+    Refused while a rent payment still has the listing marked rented.
+    """
+    prop = await _property_for_edit(db, property_id, user)
+    if has_active_paid_rental(prop):
+        raise ConflictError(
+            "Cannot delete this listing while it has an active paid rental",
+            details={"property_id": prop.id, "status": prop.status},
+        )
+    deleted_at = datetime.now(timezone.utc)
+    prop.status = "deleted"
+    prop.deleted_at = deleted_at
+    await db.flush()
+    return {
+        "id": prop.id,
+        "status": prop.status,
+        "deleted_at": deleted_at.isoformat(),
+    }
 
 
 @router.post("/{property_id}/save")
@@ -547,7 +674,7 @@ async def save_property(
     user: User = Depends(require_roles("student", "seeker")),
 ) -> dict:
     prop = await db.get(Property, property_id)
-    if not prop:
+    if not prop or _is_deleted(prop):
         raise NotFoundError("Property not found")
     existing = await db.execute(
         select(SavedProperty).where(
@@ -568,7 +695,7 @@ async def unsave_property(
     user: User = Depends(get_current_user),
 ) -> dict:
     prop = await db.get(Property, property_id)
-    if not prop:
+    if not prop or _is_deleted(prop):
         raise NotFoundError("Property not found")
     result = await db.execute(
         select(SavedProperty).where(
@@ -605,12 +732,19 @@ def _check_property_image_key(object_key: str, user_id: str) -> None:
         raise ForbiddenError("Cannot attach another user's upload")
 
 
-def _can_edit_property(prop: Property, user: User) -> bool:
-    return (
-        user.role == "admin"
-        or prop.owner_user_id == user.id
-        or prop.agent_user_id == user.id
-    )
+async def _delete_stored_image(object_key: str) -> None:
+    """Remove the object from R2 or local storage. Failure does not fail the request."""
+    purpose = object_key.split("/", 1)[0] if object_key else ""
+    try:
+        await get_storage_provider().delete_object(
+            object_key=object_key,
+            public=purpose in PUBLIC_PURPOSES,
+        )
+    except Exception as exc:
+        logger.warning(
+            "Property image object delete failed: exception_type=%s",
+            type(exc).__name__,
+        )
 
 
 @router.post("/{property_id}/images", response_model=PropertyImageOut)
@@ -620,11 +754,7 @@ async def attach_property_image(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(require_roles("landlord", "agent")),
 ) -> dict:
-    prop = await db.get(Property, property_id)
-    if not prop:
-        raise NotFoundError("Property not found")
-    if not _can_edit_property(prop, user):
-        raise ForbiddenError("Not your property")
+    prop = await _property_for_edit(db, property_id, user)
     _check_property_image_key(body.object_key, user.id)
 
     existing = await db.execute(
@@ -650,7 +780,9 @@ async def attach_property_image(
                 )
             )
         ).scalar()
-        sort_order = int(max_row or -1) + 1
+        # 0 is a real sort order. `or -1` would treat it as missing and
+        # assign the next image the same position.
+        sort_order = int(-1 if max_row is None else max_row) + 1
     else:
         sort_order = body.sort_order
 
@@ -677,14 +809,97 @@ async def detach_property_image(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(require_roles("landlord", "agent")),
 ) -> dict:
-    prop = await db.get(Property, property_id)
-    if not prop:
-        raise NotFoundError("Property not found")
-    if not _can_edit_property(prop, user):
-        raise ForbiddenError("Not your property")
+    await _property_for_edit(db, property_id, user)
     image = await db.get(PropertyImage, image_id)
     if image is None or image.property_id != property_id:
         raise NotFoundError("Image not found")
+    was_cover = image.is_cover
+    object_key = image.object_key
     await db.delete(image)
     await db.flush()
+    if was_cover:
+        nxt = (
+            await db.execute(
+                select(PropertyImage)
+                .where(PropertyImage.property_id == property_id)
+                .order_by(PropertyImage.sort_order, PropertyImage.created_at)
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if nxt is not None:
+            nxt.is_cover = True
+            await db.flush()
+    await _delete_stored_image(object_key)
     return {"ok": True}
+
+
+@router.post("/{property_id}/images/{image_id}/cover", response_model=PropertyImageOut)
+async def set_cover_image(
+    property_id: str,
+    image_id: str,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(require_roles("landlord", "agent")),
+) -> dict:
+    await _property_for_edit(db, property_id, user)
+    image = await db.get(PropertyImage, image_id)
+    if image is None or image.property_id != property_id:
+        raise NotFoundError("Image not found")
+    await db.execute(
+        update(PropertyImage)
+        .where(PropertyImage.property_id == property_id)
+        .values(is_cover=False)
+        .execution_options(synchronize_session=False)
+    )
+    # Reload so the committed flag is false, then mark this row the cover.
+    # Setting true on the pre-update value would look like a no-op to the ORM
+    # and the bulk update would leave the listing with no cover.
+    await db.refresh(image)
+    image.is_cover = True
+    await db.flush()
+    return {
+        "id": image.id,
+        "url": stored_object_url(image.object_key),
+        "is_cover": True,
+        "sort_order": image.sort_order,
+    }
+
+
+class PropertyImageOrder(BaseModel):
+    image_ids: list[str] = Field(min_length=0, max_length=100)
+
+
+@router.put("/{property_id}/images/order", response_model=list[PropertyImageOut])
+async def reorder_property_images(
+    property_id: str,
+    body: PropertyImageOrder,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(require_roles("landlord", "agent")),
+) -> list[dict]:
+    """Set sort_order from the given id list. The list must be every image once."""
+    await _property_for_edit(db, property_id, user)
+    rows = (
+        await db.execute(
+            select(PropertyImage)
+            .where(PropertyImage.property_id == property_id)
+            .order_by(PropertyImage.sort_order, PropertyImage.created_at)
+        )
+    ).scalars().all()
+    current = {row.id: row for row in rows}
+    if len(body.image_ids) != len(current) or set(body.image_ids) != set(current):
+        raise ValidationAppError(
+            "image_ids must list every image on this property exactly once"
+        )
+    ordered: list[dict] = []
+    for index, image_id in enumerate(body.image_ids):
+        image = current[image_id]
+        image.sort_order = index
+        ordered.append(
+            {
+                "id": image.id,
+                "url": stored_object_url(image.object_key),
+                "is_cover": image.is_cover,
+                "sort_order": index,
+            }
+        )
+    await db.flush()
+    return ordered

@@ -20,6 +20,11 @@ async def payment_webhook(
     Payment provider webhook.
     When PAYMENT_PROVIDER is unset/mock, accepts payload for local testing only.
     When a real provider is configured, signature verification must pass.
+
+    This stub does not yet decide that a rental was captured. When it does,
+    call mark_property_rented for kind "rental" only. Inspection and roommate
+    fees must not take a listing off the market. The live hook today is
+    pay_rent_request.
     """
     settings = get_settings()
     body = await request.body()
