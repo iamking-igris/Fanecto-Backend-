@@ -57,6 +57,12 @@ class Property(Base):
     amenities_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     verification_status: Mapped[str] = mapped_column(String(32), default="unverified")
     published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Set when a rent payment for this listing succeeds. Cleared when the
+    # landlord relists it. Null on every row that has never been rented.
+    rented_by_user_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
+    rented_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Soft delete. Status is also "deleted". Hidden from every list, including mine.
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()

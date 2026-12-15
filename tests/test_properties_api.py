@@ -67,7 +67,7 @@ def test_create_property_returns_extended_fields(client):
 def test_get_property_by_id(client):
     token, _ = _register(client, "landlord")
     prop = _create_property(client, token)
-    resp = client.get(f"/api/v1/properties/{prop['id']}")
+    resp = client.get(f"/api/v1/properties/{prop['id']}", headers=_headers(token))
     assert resp.status_code == 200, resp.text
     data = resp.json()
     assert data["id"] == prop["id"]
@@ -81,8 +81,13 @@ def test_property_lifecycle_create_list_get_patch_publish(client):
     prop = _create_property(client, token)
     pid = prop["id"]
 
-    # Drafts appear when explicitly requested
+    # Drafts stay off the public list, even when status=draft is requested.
     resp = client.get("/api/v1/properties?status=draft")
+    assert resp.status_code == 200
+    assert pid not in [p["id"] for p in resp.json()]
+
+    # The owner still sees the draft.
+    resp = client.get("/api/v1/properties?mine=true", headers=_headers(token))
     assert resp.status_code == 200
     assert pid in [p["id"] for p in resp.json()]
 
@@ -91,8 +96,8 @@ def test_property_lifecycle_create_list_get_patch_publish(client):
     assert resp.status_code == 200
     assert pid not in [p["id"] for p in resp.json()]
 
-    # GET by id
-    resp = client.get(f"/api/v1/properties/{pid}")
+    # GET by id — drafts are visible to the owner
+    resp = client.get(f"/api/v1/properties/{pid}", headers=_headers(token))
     assert resp.status_code == 200
     assert resp.json()["title"] == prop["title"]
 
@@ -148,7 +153,7 @@ def test_patch_forbidden_for_other_landlord(client):
     )
     assert resp.status_code == 403
     # property unchanged
-    resp = client.get(f"/api/v1/properties/{prop['id']}")
+    resp = client.get(f"/api/v1/properties/{prop['id']}", headers=_headers(owner_token))
     assert resp.json()["title"] == "Sunny two bedroom flat"
 
 
@@ -168,7 +173,7 @@ def test_patch_validation(client):
     )
     assert resp.status_code == 422
     # nothing was applied
-    resp = client.get(f"/api/v1/properties/{prop['id']}")
+    resp = client.get(f"/api/v1/properties/{prop['id']}", headers=_headers(token))
     assert resp.json()["rent_amount"] == 750_000
     assert resp.json()["title"] == "Sunny two bedroom flat"
 
@@ -298,7 +303,7 @@ def test_create_and_update_location_round_trip(client):
     assert prop["area"] == "Yaba"
     assert prop["address_line"] == "12 Test Street"
 
-    resp = client.get(f"/api/v1/properties/{prop['id']}")
+    resp = client.get(f"/api/v1/properties/{prop['id']}", headers=_headers(token))
     assert resp.status_code == 200
     fetched = resp.json()
     assert fetched["google_place_id"] == "ChIJtestPlaceYaba"
@@ -401,7 +406,7 @@ def test_location_coordinate_validation(client):
     )
     assert resp.status_code == 422
     assert "latitude and longitude" in resp.text
-    resp = client.get(f"/api/v1/properties/{prop['id']}")
+    resp = client.get(f"/api/v1/properties/{prop['id']}", headers=_headers(token))
     assert resp.json()["latitude"] is None
     assert resp.json()["longitude"] is None
 
@@ -413,7 +418,7 @@ def test_location_coordinate_validation(client):
     )
     assert resp.status_code == 422
     assert "latitude and longitude" in resp.text
-    resp = client.get(f"/api/v1/properties/{pinned['id']}")
+    resp = client.get(f"/api/v1/properties/{pinned['id']}", headers=_headers(token))
     assert resp.json()["latitude"] == pytest.approx(6.51, abs=1e-6)
     assert resp.json()["longitude"] == pytest.approx(3.38, abs=1e-6)
 
