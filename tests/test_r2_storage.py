@@ -156,6 +156,83 @@ def test_incomplete_r2_settings_fall_back_to_local(client, s3, monkeypatch):
     assert urlparse(data["upload_url"]).path.startswith("/api/v1/uploads/local/")
 
 
+@pytest.mark.parametrize(
+    ("content_type", "extension"),
+    [
+        ("video/mp4", ".mp4"),
+        ("video/webm", ".webm"),
+        ("video/quicktime", ".mov"),
+    ],
+)
+def test_property_video_uses_public_bucket(client, r2_env, s3, content_type, extension):
+    token, user_id = _register(client)
+    resp = client.post(
+        "/api/v1/uploads/presign",
+        json={"purpose": "property_video", "content_type": content_type, "max_bytes": 100 * _MB},
+        headers=_headers(token),
+    )
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    assert data["provider"] == "r2"
+    assert data["public"] is True
+    assert data["max_bytes"] == 100 * _MB
+    assert data["key"].startswith(f"property_video/{user_id}/")
+    assert data["key"].endswith(extension)
+    assert data["public_url"] == f"https://cdn.example.test/{data['key']}"
+    assert data["required_headers"] == {"Content-Type": content_type}
+
+    put = s3.client.generate_presigned_url.call_args
+    assert put.args[0] == "put_object"
+    assert put.kwargs["Params"]["Bucket"] == "fanecto-public"
+    assert put.kwargs["Params"]["Key"] == data["key"]
+    assert put.kwargs["Params"]["ContentType"] == content_type
+
+    s3.client.head_object.return_value = {"ContentLength": 4096, "ContentType": content_type}
+    resp = client.post(
+        "/api/v1/uploads/complete",
+        json={"key": data["key"], "purpose": "property_video"},
+        headers=_headers(token),
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["public"] is True
+    assert body["public_url"] == f"https://cdn.example.test/{data['key']}"
+    assert body["url"] == body["public_url"]
+    assert body["content_type"] == content_type
+    head = s3.client.head_object.call_args
+    assert head.kwargs["Bucket"] == "fanecto-public"
+    assert head.kwargs["Key"] == data["key"]
+
+    resp = client.get(f"/api/v1/files/{data['key']}", follow_redirects=False)
+    assert resp.status_code == 302
+    assert resp.headers["location"] == body["public_url"]
+
+
+def test_property_video_r2_complete_rejects_oversize_and_non_video(client, r2_env, s3):
+    token, user_id = _register(client)
+    key = f"property_video/{user_id}/{uuid.uuid4()}.mp4"
+    s3.client.head_object.return_value = {
+        "ContentLength": 100 * _MB + 1,
+        "ContentType": "video/mp4",
+    }
+    resp = client.post(
+        "/api/v1/uploads/complete",
+        json={"key": key, "purpose": "property_video"},
+        headers=_headers(token),
+    )
+    assert resp.status_code == 422
+    assert resp.json()["error"]["details"]["max_bytes"] == 100 * _MB
+
+    s3.client.head_object.return_value = {"ContentLength": 20, "ContentType": "image/jpeg"}
+    resp = client.post(
+        "/api/v1/uploads/complete",
+        json={"key": key, "purpose": "property_video"},
+        headers=_headers(token),
+    )
+    assert resp.status_code == 422
+    assert resp.json()["error"]["details"]["content_type"] == "image/jpeg"
+
+
 def test_public_presign_requires_base_url(client, r2_env, s3, monkeypatch):
     monkeypatch.setenv("R2_PUBLIC_BASE_URL", "")
     get_settings.cache_clear()

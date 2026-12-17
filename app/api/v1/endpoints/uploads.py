@@ -37,7 +37,26 @@ files_router = APIRouter(prefix="/files", tags=["files"])
 # rely on. A provided header cannot raise that above the per-purpose cap.
 DEFAULT_MAX_BYTES = 5_000_000
 
-_PURPOSE_LIST = "property_image|avatar|roommate_photo|id_document|inspection_photo|inspection_video|chat_attachment"
+_PURPOSE_LIST = (
+    "property_image|property_video|avatar|roommate_photo|id_document|"
+    "inspection_photo|inspection_video|chat_attachment"
+)
+
+# Some platforms omit these from the mime database. Playback needs the real type.
+_VIDEO_MEDIA_TYPES = {
+    ".mp4": "video/mp4",
+    ".webm": "video/webm",
+    ".mov": "video/quicktime",
+}
+
+
+def _file_media_type(filename: str) -> str:
+    dot = filename.rfind(".")
+    suffix = filename[dot:].lower() if dot >= 0 else ""
+    explicit = _VIDEO_MEDIA_TYPES.get(suffix)
+    if explicit:
+        return explicit
+    return mimetypes.guess_type(filename)[0] or "application/octet-stream"
 
 
 def _check_key_safety(key: str) -> list[str]:
@@ -321,10 +340,12 @@ async def download_file(
 ):
     """Serve a locally stored object.
 
-    property_image, avatar, and roommate_photo are public. Everything else
-    needs the owner, an admin, or a short-lived download signature. When the
-    bytes are not on disk and R2 is configured, public keys redirect to the
-    public URL and private keys redirect to a presigned GET.
+    property_image, property_video, avatar, and roommate_photo are public.
+    Everything else needs the owner, an admin, or a short-lived download
+    signature. When the bytes are not on disk and R2 is configured, public
+    keys redirect to the public URL and private keys redirect to a presigned
+    GET. Video keys are served as video/mp4, video/webm, or video/quicktime
+    so a browser can play them, including Range requests.
     """
     parts = _check_key_safety(key)
     signed = _signature_authorizes(key, expires, signature)
@@ -339,8 +360,7 @@ async def download_file(
 
     path = object_path(key)
     if path.is_file():
-        media_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
-        return FileResponse(path, media_type=media_type)
+        return FileResponse(path, media_type=_file_media_type(path.name))
 
     settings = get_settings()
     if policy is not None and r2_configured(settings):

@@ -157,6 +157,7 @@ _MB = 1024 * 1024
     ("purpose", "content_type", "max_bytes", "public", "extension"),
     [
         ("property_image", "image/jpeg", 10 * _MB, True, ".jpg"),
+        ("property_video", "video/mp4", 100 * _MB, True, ".mp4"),
         ("avatar", "image/png", 10 * _MB, True, ".png"),
         ("roommate_photo", "image/webp", 10 * _MB, True, ".webp"),
         ("id_document", "application/pdf", 20 * _MB, False, ".pdf"),
@@ -201,6 +202,7 @@ def test_presign_purpose_limits(client, purpose, content_type, max_bytes, public
         ("avatar", "image/svg+xml"),
         ("id_document", "video/mp4"),
         ("inspection_video", "image/jpeg"),
+        ("property_video", "image/jpeg"),
         ("chat_attachment", "application/zip"),
         ("not_a_purpose", "image/jpeg"),
     ],
@@ -410,6 +412,180 @@ def test_public_url_endpoint_needs_no_ownership(client):
     assert body["public"] is True
     assert body["url"] == f"{get_settings().backend_url}/api/v1/files/{key}"
     assert body["expires_in_seconds"] is None
+
+
+@pytest.mark.parametrize(
+    ("content_type", "extension", "media_type", "body"),
+    [
+        ("video/mp4", ".mp4", "video/mp4", b"\x00\x00\x00\x18ftypmp42"),
+        ("video/webm", ".webm", "video/webm", b"\x1a\x45\xdf\xa3webm"),
+        ("video/quicktime", ".mov", "video/quicktime", b"\x00\x00\x00\x14ftypqt  "),
+    ],
+)
+def test_property_video_presign_put_complete_and_public_read(
+    client, content_type, extension, media_type, body
+):
+    owner, user_id = _register(client, "landlord")
+    stranger, _ = _register(client, "student")
+    resp = client.post(
+        "/api/v1/uploads/presign",
+        json={"purpose": "property_video", "content_type": content_type, "max_bytes": 100 * _MB},
+        headers=_headers(owner),
+    )
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    key = data["key"]
+    assert data["object_key"] == key
+    assert data["provider"] == "local"
+    assert data["method"] == "PUT"
+    assert data["public"] is True
+    assert data["purpose"] == "property_video"
+    assert data["max_bytes"] == 100 * _MB
+    assert key.startswith(f"property_video/{user_id}/")
+    assert key.endswith(extension)
+    assert data["required_headers"]["Content-Type"] == content_type
+    assert data["headers"]["X-Max-Bytes"] == str(100 * _MB)
+    public_url = f"{get_settings().backend_url}/api/v1/files/{key}"
+    assert data["public_url"] == public_url
+
+    path = urlparse(data["upload_url"]).path
+    resp = client.put(
+        path,
+        content=body,
+        headers={**_headers(owner), **data["required_headers"]},
+    )
+    assert resp.status_code == 200, resp.text
+
+    resp = client.post(
+        "/api/v1/uploads/complete",
+        json={"key": key, "purpose": "property_video"},
+        headers=_headers(owner),
+    )
+    assert resp.status_code == 200, resp.text
+    done = resp.json()
+    assert done["provider"] == "local"
+    assert done["key"] == key
+    assert done["object_key"] == key
+    assert done["purpose"] == "property_video"
+    assert done["public"] is True
+    assert done["content_type"] == content_type
+    assert done["size_bytes"] == len(body)
+    assert done["url"] == public_url
+    assert done["public_url"] == public_url
+    assert done["expires_in_seconds"] is None
+
+    resp = client.get("/api/v1/uploads/url", params={"key": key}, headers=_headers(stranger))
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["public"] is True
+    assert resp.json()["public_url"] == public_url
+    assert resp.json()["url"] == public_url
+
+    resp = client.get(f"/api/v1/files/{key}")
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].split(";", 1)[0] == media_type
+    assert resp.headers["accept-ranges"] == "bytes"
+    assert resp.content == body
+
+    resp = client.get(f"/api/v1/files/{key}", headers={"Range": "bytes=0-3"})
+    assert resp.status_code == 206
+    assert resp.headers["content-type"].split(";", 1)[0] == media_type
+    assert resp.headers["content-range"] == f"bytes 0-3/{len(body)}"
+    assert resp.content == body[:4]
+
+
+def test_property_video_accepts_codec_parameter(client):
+    token, _ = _register(client, "landlord")
+    resp = client.post(
+        "/api/v1/uploads/presign",
+        json={
+            "purpose": "property_video",
+            "content_type": 'video/mp4; codecs="avc1.42E01E, mp4a.40.2"',
+            "max_bytes": 8 * _MB,
+        },
+        headers=_headers(token),
+    )
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    assert data["headers"]["Content-Type"] == "video/mp4"
+    assert data["key"].endswith(".mp4")
+    assert data["public"] is True
+    assert data["max_bytes"] == 100 * _MB
+
+
+@pytest.mark.parametrize(
+    "content_type",
+    ["image/jpeg", "image/png", "image/webp", "video/ogg", "application/octet-stream", "text/plain"],
+)
+def test_property_video_rejects_non_video_content_types(client, content_type):
+    token, _ = _register(client, "landlord")
+    resp = client.post(
+        "/api/v1/uploads/presign",
+        json={"purpose": "property_video", "content_type": content_type, "max_bytes": 100 * _MB},
+        headers=_headers(token),
+    )
+    assert resp.status_code == 422
+    details = resp.json()["error"]["details"]
+    assert details["content_type"] == content_type
+    assert details["allowed_content_types"] == ["video/mp4", "video/quicktime", "video/webm"]
+
+
+def test_property_video_rejects_oversized_max_bytes(client):
+    from app.integrations.storage.local import save_local_upload
+
+    token, user_id = _register(client, "landlord")
+    resp = client.post(
+        "/api/v1/uploads/presign",
+        json={
+            "purpose": "property_video",
+            "content_type": "video/mp4",
+            "max_bytes": 100 * _MB + 1,
+        },
+        headers=_headers(token),
+    )
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    assert data["max_bytes"] == 100 * _MB
+    assert data["headers"]["X-Max-Bytes"] == str(100 * _MB)
+    assert data["public_url"]
+
+    key = data["key"]
+    resp = client.put(
+        urlparse(data["upload_url"]).path,
+        content=b"x" * 64,
+        headers={
+            **_headers(token),
+            "Content-Type": "video/mp4",
+            "X-Max-Bytes": str(100 * _MB + 1),
+        },
+    )
+    assert resp.status_code == 200, resp.text
+
+    over = f"property_video/{user_id}/{uuid.uuid4()}.webm"
+    save_local_upload(over, b"x", "video/webm")
+    with object_path(over).open("r+b") as handle:
+        handle.seek(100 * _MB)
+        handle.write(b"x")
+
+    resp = client.post(
+        "/api/v1/uploads/complete",
+        json={"key": over, "purpose": "property_video"},
+        headers=_headers(token),
+    )
+    assert resp.status_code == 422, resp.text
+    details = resp.json()["error"]["details"]
+    assert details["max_bytes"] == 100 * _MB
+    assert details["size_bytes"] == 100 * _MB + 1
+
+    resp = client.put(
+        f"/api/v1/uploads/local/{key}",
+        content=b"x" * (100 * _MB + 1),
+        headers={
+            **_headers(token),
+            "Content-Type": "video/mp4",
+            "X-Max-Bytes": str(200 * _MB),
+        },
+    )
+    assert resp.status_code == 422
 
 
 def test_object_key_traversal_rejected(client):
