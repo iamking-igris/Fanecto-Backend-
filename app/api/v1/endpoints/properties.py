@@ -3,9 +3,17 @@ import logging
 import math
 from datetime import datetime, timezone
 from decimal import Decimal
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Header, Query
-from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    Field,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 from sqlalchemy import case, func, literal, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -54,6 +62,28 @@ def _require_coordinate_pair(latitude: float | None, longitude: float | None) ->
         raise ValueError("latitude and longitude must both be set or both be null")
 
 
+FurnishedStatus = Literal["furnished", "semi-furnished", "unfurnished"]
+
+
+def _normalize_furnished(value: object) -> object:
+    """Accept the wizard's three strings, and bools from older clients.
+
+    True becomes "furnished" and False becomes "unfurnished". Anything else
+    is left for the Literal check, which rejects it with 422.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return "furnished" if value else "unfurnished"
+    if isinstance(value, str):
+        cleaned = value.strip().lower()
+        return cleaned or None
+    return value
+
+
+FurnishedValue = Annotated[FurnishedStatus | None, BeforeValidator(_normalize_furnished)]
+
+
 class PropertyCreate(BaseModel):
     title: str = Field(min_length=3, max_length=300)
     description: str | None = None
@@ -70,6 +100,14 @@ class PropertyCreate(BaseModel):
     rent_frequency: str = "annually"
     bedrooms: int | None = None
     bathrooms: int | None = None
+    toilets: int | None = Field(default=None, ge=0)
+    total_units: int = Field(default=1, ge=1)
+    # Omitted (or null) means "all units are available".
+    available_units: int | None = Field(default=None, ge=0)
+    service_charge: int | None = Field(default=None, ge=0)
+    available_from: str | None = Field(default=None, max_length=32)
+    furnished: FurnishedValue = None
+    video_url: str | None = Field(default=None, max_length=2048)
     # Additive: same field PropertyUpdate already accepted, so a listing can be
     # created with its amenities in one round-trip (no schema change).
     amenities: list[str] | None = None
@@ -84,9 +122,24 @@ class PropertyCreate(BaseModel):
     def _strip_location_text(cls, value: str | None) -> str | None:
         return _blank_to_none(value)
 
+    @field_validator("available_from", "video_url")
+    @classmethod
+    def _strip_listing_text(cls, value: str | None) -> str | None:
+        return _blank_to_none(value)
+
     @model_validator(mode="after")
     def _coordinates_both_or_neither(self) -> "PropertyCreate":
         _require_coordinate_pair(self.latitude, self.longitude)
+        return self
+
+    @model_validator(mode="after")
+    def _default_available_units(self) -> "PropertyCreate":
+        # A listing that names a unit count but not how many are free is
+        # fully available. Both omitted stays at the single-unit default.
+        if self.available_units is None:
+            self.available_units = self.total_units
+        if self.available_units > self.total_units:
+            raise ValueError("available_units cannot exceed total_units")
         return self
 
 
@@ -108,6 +161,13 @@ class PropertyUpdate(BaseModel):
     rent_frequency: str | None = None
     bedrooms: int | None = None
     bathrooms: int | None = None
+    toilets: int | None = Field(default=None, ge=0)
+    total_units: int | None = Field(default=None, ge=1)
+    available_units: int | None = Field(default=None, ge=0)
+    service_charge: int | None = Field(default=None, ge=0)
+    available_from: str | None = Field(default=None, max_length=32)
+    furnished: FurnishedValue = None
+    video_url: str | None = Field(default=None, max_length=2048)
     amenities: list[str] | None = None
 
     @field_validator("latitude", "longitude")
@@ -120,6 +180,11 @@ class PropertyUpdate(BaseModel):
     def _strip_location_text(cls, value: str | None) -> str | None:
         return _blank_to_none(value)
 
+    @field_validator("available_from", "video_url")
+    @classmethod
+    def _strip_listing_text(cls, value: str | None) -> str | None:
+        return _blank_to_none(value)
+
     @model_validator(mode="after")
     def _coordinates_both_or_neither_when_both_sent(self) -> "PropertyUpdate":
         # A patch may change one side when the stored row already has the other.
@@ -127,6 +192,18 @@ class PropertyUpdate(BaseModel):
         # they still have to be a pair (two numbers, or two nulls).
         if "latitude" in self.model_fields_set and "longitude" in self.model_fields_set:
             _require_coordinate_pair(self.latitude, self.longitude)
+        return self
+
+    @model_validator(mode="after")
+    def _units_fit_when_both_sent(self) -> "PropertyUpdate":
+        if (
+            "total_units" in self.model_fields_set
+            and "available_units" in self.model_fields_set
+            and self.total_units is not None
+            and self.available_units is not None
+            and self.available_units > self.total_units
+        ):
+            raise ValueError("available_units cannot exceed total_units")
         return self
 
 
@@ -160,6 +237,13 @@ class PropertyPublic(BaseModel):
     address_line: str | None = None
     bedrooms: int | None = None
     bathrooms: int | None = None
+    toilets: int | None = None
+    total_units: int = 1
+    available_units: int = 1
+    service_charge: int | None = None
+    available_from: str | None = None
+    furnished: FurnishedStatus | None = None
+    video_url: str | None = None
     amenities: list[str] | None = None
     images: list[PropertyImageOut] = []
     # Computed from inspections with a ready report (additive — no schema change)
@@ -303,6 +387,22 @@ async def _property_for_edit(
     return prop
 
 
+def _ensure_unit_counts(prop: Property, data: dict) -> None:
+    """Reject a patch that would leave available_units outside 0..total_units.
+
+    A patch may send only one side. Compare it with the stored row. Creating
+    a listing defaults a missing available_units to total_units instead.
+    """
+    if "total_units" not in data and "available_units" not in data:
+        return
+    total = data["total_units"] if "total_units" in data else prop.total_units
+    available = data["available_units"] if "available_units" in data else prop.available_units
+    if total is None or total < 1:
+        raise ValidationAppError("total_units must be at least 1")
+    if available is None or available < 0 or available > total:
+        raise ValidationAppError("available_units must be between 0 and total_units")
+
+
 def _ensure_stored_coordinate_pair(prop: Property, data: dict) -> None:
     """Reject a patch that would leave exactly one of lat/lng set."""
     if "latitude" not in data and "longitude" not in data:
@@ -388,6 +488,13 @@ async def serialize_property(
         "address_line": prop.address_line,
         "bedrooms": prop.bedrooms,
         "bathrooms": prop.bathrooms,
+        "toilets": prop.toilets,
+        "total_units": prop.total_units,
+        "available_units": prop.available_units,
+        "service_charge": prop.service_charge,
+        "available_from": prop.available_from,
+        "furnished": prop.furnished,
+        "video_url": prop.video_url,
         "amenities": _parse_amenities(prop.amenities_json),
         "images": images,
         "inspected": inspected_at is not None,
@@ -563,6 +670,15 @@ async def create_property(
         rent_frequency=body.rent_frequency,
         bedrooms=body.bedrooms,
         bathrooms=body.bathrooms,
+        toilets=body.toilets,
+        total_units=body.total_units,
+        available_units=(
+            body.total_units if body.available_units is None else body.available_units
+        ),
+        service_charge=body.service_charge,
+        available_from=body.available_from,
+        furnished=body.furnished,
+        video_url=body.video_url,
         amenities_json=json.dumps(body.amenities) if body.amenities is not None else None,
         verification_status="unverified",
     )
@@ -584,12 +700,21 @@ async def update_property(
     prop = await _property_for_edit(db, property_id, user)
     data = body.model_dump(exclude_unset=True)
     # Columns that must never be null if provided
-    for name in ("title", "property_type", "state", "area", "rent_amount"):
+    for name in (
+        "title",
+        "property_type",
+        "state",
+        "area",
+        "rent_amount",
+        "total_units",
+        "available_units",
+    ):
         if name in data and data[name] is None:
             raise ValidationAppError(f"{name} cannot be null")
     if "amenities" in data:
         amenities = data.pop("amenities")
         prop.amenities_json = json.dumps(amenities) if amenities is not None else None
+    _ensure_unit_counts(prop, data)
     _ensure_stored_coordinate_pair(prop, data)
     # Note: status / verification_status / published_at are never editable here —
     # editing a listing must not restart verification.
@@ -616,6 +741,11 @@ async def publish_property(
     if previous == "rented":
         prop.rented_by_user_id = None
         prop.rented_at = None
+        # The last rent payment set available_units to 0. Putting the listing
+        # back on the market offers every unit again unless the landlord
+        # already chose a positive count.
+        if prop.available_units <= 0:
+            prop.available_units = prop.total_units if prop.total_units >= 1 else 1
     prop.status = "published"
     if previous != "published":
         prop.published_at = datetime.now(timezone.utc)

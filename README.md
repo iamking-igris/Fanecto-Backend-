@@ -26,7 +26,7 @@ uvicorn app.main:app --reload --port 8000
 | Google OAuth | Scaffold — fill `GOOGLE_*` |
 | Properties | Ready |
 | Inspections (request→quote→pay→access→report) | Ready |
-| Messages (with payment/roommate gates) | Ready |
+| Messages (rental chat on published listings; inspection and roommate gates) | Ready |
 | Roommates (₦3,000 fee) | Ready |
 | Rent payment requests | Ready |
 | Notifications / support | Ready |
@@ -39,7 +39,7 @@ uvicorn app.main:app --reload --port 8000
 - Rent platform fee **5%**
 - Inspection **20% / 80%** (transport policy configurable)
 - Roommate connection **₦3,000**
-- Chat after inspection payment only
+- Rental chat is available on a published listing without an inspection. Inspection chat still unlocks only after payment. Roommate chat still unlocks only after a paid, accepted connection.
 - Quote accept/decline only (no counter-offer)
 - Landlord/agent access authorization required
 

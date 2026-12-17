@@ -1,13 +1,16 @@
 from __future__ import annotations
 
-from sqlalchemy import and_, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
-from app.core.exceptions import ForbiddenError, NotFoundError, ValidationAppError
+from app.core.exceptions import ConflictError, ForbiddenError, NotFoundError, ValidationAppError
 from app.models.inspection import Inspection
 from app.models.messaging import Conversation, ConversationParticipant, Message
+from app.models.property import Property
 from app.models.roommate import RoommateConnection
 from app.models.user import User
+from app.services.property_status import STATUS_DELETED, STATUS_PUBLISHED
 
 
 async def _user_in_conversation(db: AsyncSession, conversation_id: str, user_id: str) -> bool:
@@ -40,6 +43,86 @@ async def ensure_inspection_conversation(
     for uid in {inspection.seeker_id, inspection.inspector_id}:
         db.add(ConversationParticipant(conversation_id=conv.id, user_id=uid))
     inspection.conversation_id = conv.id
+    await db.flush()
+    return conv
+
+
+async def _find_rental_conversation(
+    db: AsyncSession,
+    *,
+    property_id: str,
+    renter_id: str,
+    landlord_id: str,
+) -> Conversation | None:
+    """The rental thread between this renter and landlord for one listing."""
+    renter = aliased(ConversationParticipant)
+    landlord = aliased(ConversationParticipant)
+    result = await db.execute(
+        select(Conversation)
+        .join(renter, renter.conversation_id == Conversation.id)
+        .join(landlord, landlord.conversation_id == Conversation.id)
+        .where(
+            Conversation.context == "rental",
+            Conversation.property_id == property_id,
+            renter.user_id == renter_id,
+            landlord.user_id == landlord_id,
+        )
+        .order_by(Conversation.created_at.asc())
+        .limit(1)
+    )
+    return result.scalar_one_or_none()
+
+
+async def open_rental_conversation(
+    db: AsyncSession,
+    *,
+    user: User,
+    property_id: str,
+    body: str | None = None,
+) -> Conversation:
+    """Start or return the rental chat for a published listing.
+
+    Inspection and a rent request are not required. The caller must be
+    authenticated and must not own the listing. Repeating the call returns
+    the same conversation. An optional `body` is stored only when this call
+    creates the conversation, so a retry does not duplicate the greeting.
+    """
+    prop = await db.get(Property, property_id)
+    if prop is None or prop.status == STATUS_DELETED or prop.deleted_at is not None:
+        raise NotFoundError("Property not found")
+    if prop.status != STATUS_PUBLISHED:
+        raise ConflictError("Rental chat is only available for a published listing")
+    if user.id == prop.owner_user_id:
+        raise ForbiddenError("You cannot start a rental chat on your own listing")
+
+    existing = await _find_rental_conversation(
+        db,
+        property_id=prop.id,
+        renter_id=user.id,
+        landlord_id=prop.owner_user_id,
+    )
+    if existing is not None:
+        return existing
+
+    conv = Conversation(
+        context="rental",
+        property_id=prop.id,
+        restricted=False,
+    )
+    db.add(conv)
+    await db.flush()
+    db.add(ConversationParticipant(conversation_id=conv.id, user_id=user.id))
+    db.add(ConversationParticipant(conversation_id=conv.id, user_id=prop.owner_user_id))
+    greeting = (body or "").strip()
+    if greeting:
+        db.add(
+            Message(
+                conversation_id=conv.id,
+                sender_id=user.id,
+                body=greeting,
+                kind="text",
+            )
+        )
     await db.flush()
     return conv
 
