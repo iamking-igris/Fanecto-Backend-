@@ -120,7 +120,7 @@ def test_create_persists_listing_fields_and_defaults_available_units(client):
         toilets=3,
         service_charge=50_000,
         available_from="2026-04-01",
-        furnished=True,
+        furnished="semi-furnished",
         video_url="https://example.com/tour.mp4",
     )
     assert created["total_units"] == 4
@@ -129,7 +129,7 @@ def test_create_persists_listing_fields_and_defaults_available_units(client):
     assert created["toilets"] == 3
     assert created["service_charge"] == 50_000
     assert created["available_from"] == "2026-04-01"
-    assert created["furnished"] is True
+    assert created["furnished"] == "semi-furnished"
     assert created["video_url"] == "https://example.com/tour.mp4"
 
     _publish(client, token, created["id"])
@@ -140,7 +140,7 @@ def test_create_persists_listing_fields_and_defaults_available_units(client):
     assert match["available_units"] == 4
     assert match["toilets"] == 3
     assert match["service_charge"] == 50_000
-    assert match["furnished"] is True
+    assert match["furnished"] == "semi-furnished"
     assert match["video_url"] == "https://example.com/tour.mp4"
 
 
@@ -155,7 +155,7 @@ def test_patch_updates_units_and_listing_fields(client):
             "toilets": 2,
             "service_charge": 12_000,
             "available_from": "2026-06-15",
-            "furnished": False,
+            "furnished": "unfurnished",
             "video_url": "https://example.com/walkthrough",
         },
         headers=_headers(token),
@@ -167,7 +167,7 @@ def test_patch_updates_units_and_listing_fields(client):
     assert body["toilets"] == 2
     assert body["service_charge"] == 12_000
     assert body["available_from"] == "2026-06-15"
-    assert body["furnished"] is False
+    assert body["furnished"] == "unfurnished"
     assert body["video_url"] == "https://example.com/walkthrough"
     # Untouched listing fields survive.
     assert body["bedrooms"] == 2
@@ -194,6 +194,45 @@ def test_patch_updates_units_and_listing_fields(client):
     assert cleared_body["video_url"] is None
     assert cleared_body["total_units"] == 6
     assert cleared_body["available_units"] == 5
+
+
+def test_furnished_is_a_three_value_string(client):
+    token, _ = _register(client, "landlord")
+    created = _create(client, token, furnished=True)
+    assert created["furnished"] == "furnished"
+
+    unfurnished = client.patch(
+        f"/api/v1/properties/{created['id']}",
+        json={"furnished": False},
+        headers=_headers(token),
+    )
+    assert unfurnished.status_code == 200, unfurnished.text
+    assert unfurnished.json()["furnished"] == "unfurnished"
+
+    semi = client.patch(
+        f"/api/v1/properties/{created['id']}",
+        json={"furnished": "semi-furnished"},
+        headers=_headers(token),
+    )
+    assert semi.status_code == 200, semi.text
+    assert semi.json()["furnished"] == "semi-furnished"
+
+    invalid = client.post(
+        "/api/v1/properties",
+        json=_payload(furnished="yes"),
+        headers=_headers(token),
+    )
+    assert invalid.status_code == 422, invalid.text
+    invalid_patch = client.patch(
+        f"/api/v1/properties/{created['id']}",
+        json={"furnished": "partially"},
+        headers=_headers(token),
+    )
+    assert invalid_patch.status_code == 422, invalid_patch.text
+    stored = client.get(
+        f"/api/v1/properties/{created['id']}", headers=_headers(token)
+    ).json()
+    assert stored["furnished"] == "semi-furnished"
 
 
 def test_unit_combinations_are_rejected(client):
@@ -448,6 +487,8 @@ def test_unit_columns_migration_keeps_existing_rows(tmp_path):
         assert columns["service_charge"][3] == 0
         assert columns["available_from"][3] == 0
         assert columns["furnished"][3] == 0
+        assert "BOOL" not in columns["furnished"][2].upper()
+        assert "32" in columns["furnished"][2]
         assert columns["video_url"][3] == 0
         assert str(columns["total_units"][4]) in {"1", "'1'"}
         assert str(columns["available_units"][4]) in {"1", "'1'"}

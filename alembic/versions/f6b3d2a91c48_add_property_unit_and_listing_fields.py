@@ -43,7 +43,9 @@ def upgrade() -> None:
     op.add_column(
         "properties", sa.Column("available_from", sa.String(length=32), nullable=True)
     )
-    op.add_column("properties", sa.Column("furnished", sa.Boolean(), nullable=True))
+    op.add_column(
+        "properties", sa.Column("furnished", sa.String(length=32), nullable=True)
+    )
     op.add_column(
         "properties", sa.Column("video_url", sa.String(length=2048), nullable=True)
     )

@@ -5,7 +5,6 @@ from datetime import datetime
 from decimal import Decimal
 
 from sqlalchemy import (
-    Boolean,
     DateTime,
     ForeignKey,
     Index,
@@ -71,7 +70,8 @@ class Property(Base):
     # Calendar date from the listing wizard (YYYY-MM-DD), same string style as
     # rent period fields. Null when move-in date was not collected.
     available_from: Mapped[str | None] = mapped_column(String(32), nullable=True)
-    furnished: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    # "furnished", "semi-furnished", or "unfurnished". Null when unset.
+    furnished: Mapped[str | None] = mapped_column(String(32), nullable=True)
     video_url: Mapped[str | None] = mapped_column(String(2048), nullable=True)
     amenities_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     verification_status: Mapped[str] = mapped_column(String(32), default="unverified")

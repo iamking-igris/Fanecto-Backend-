@@ -3,9 +3,17 @@ import logging
 import math
 from datetime import datetime, timezone
 from decimal import Decimal
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Header, Query
-from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    Field,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 from sqlalchemy import case, func, literal, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -54,6 +62,28 @@ def _require_coordinate_pair(latitude: float | None, longitude: float | None) ->
         raise ValueError("latitude and longitude must both be set or both be null")
 
 
+FurnishedStatus = Literal["furnished", "semi-furnished", "unfurnished"]
+
+
+def _normalize_furnished(value: object) -> object:
+    """Accept the wizard's three strings, and bools from older clients.
+
+    True becomes "furnished" and False becomes "unfurnished". Anything else
+    is left for the Literal check, which rejects it with 422.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return "furnished" if value else "unfurnished"
+    if isinstance(value, str):
+        cleaned = value.strip().lower()
+        return cleaned or None
+    return value
+
+
+FurnishedValue = Annotated[FurnishedStatus | None, BeforeValidator(_normalize_furnished)]
+
+
 class PropertyCreate(BaseModel):
     title: str = Field(min_length=3, max_length=300)
     description: str | None = None
@@ -76,7 +106,7 @@ class PropertyCreate(BaseModel):
     available_units: int | None = Field(default=None, ge=0)
     service_charge: int | None = Field(default=None, ge=0)
     available_from: str | None = Field(default=None, max_length=32)
-    furnished: bool | None = None
+    furnished: FurnishedValue = None
     video_url: str | None = Field(default=None, max_length=2048)
     # Additive: same field PropertyUpdate already accepted, so a listing can be
     # created with its amenities in one round-trip (no schema change).
@@ -136,7 +166,7 @@ class PropertyUpdate(BaseModel):
     available_units: int | None = Field(default=None, ge=0)
     service_charge: int | None = Field(default=None, ge=0)
     available_from: str | None = Field(default=None, max_length=32)
-    furnished: bool | None = None
+    furnished: FurnishedValue = None
     video_url: str | None = Field(default=None, max_length=2048)
     amenities: list[str] | None = None
 
@@ -212,7 +242,7 @@ class PropertyPublic(BaseModel):
     available_units: int = 1
     service_charge: int | None = None
     available_from: str | None = None
-    furnished: bool | None = None
+    furnished: FurnishedStatus | None = None
     video_url: str | None = None
     amenities: list[str] | None = None
     images: list[PropertyImageOut] = []
