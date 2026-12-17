@@ -3,9 +3,10 @@
 Object keys are `{purpose}/{user_id}/{uuid}.{ext}`. The extension comes from the
 allowed content type, never from a client filename.
 
-Public objects (listing photos, avatars, roommate photos) go to the public
-bucket and are addressed as `{R2_PUBLIC_BASE_URL}/{key}`. Everything else goes
-to the private bucket and is read only through a short-lived presigned GET.
+Public objects (listing photos, property walkthrough videos, avatars,
+roommate photos) go to the public bucket and are addressed as
+`{R2_PUBLIC_BASE_URL}/{key}`. Everything else goes to the private bucket and
+is read only through a short-lived presigned GET.
 
 Limits are mebibytes (1024 × 1024). They are server-side: a client cannot
 raise them.
@@ -13,6 +14,7 @@ raise them.
 | Purpose            | Bucket  | Max   | Content types                                      |
 |--------------------|---------|-------|----------------------------------------------------|
 | property_image     | public  | 10 MB | jpeg, png, webp                                    |
+| property_video     | public  | 100 MB| mp4, webm, quicktime                               |
 | avatar             | public  | 10 MB | jpeg, png, webp                                    |
 | roommate_photo     | public  | 10 MB | jpeg, png, webp                                    |
 | id_document        | private | 20 MB | jpeg, png, webp, pdf                               |
@@ -35,6 +37,7 @@ UPLOAD_URL_EXPIRES_SECONDS = 900
 DOWNLOAD_URL_EXPIRES_SECONDS = 300
 
 _IMAGES = frozenset({"image/jpeg", "image/png", "image/webp"})
+_VIDEOS = frozenset({"video/mp4", "video/webm", "video/quicktime"})
 
 _EXTENSIONS = {
     "image/jpeg": "jpg",
@@ -60,18 +63,14 @@ class UploadPolicy:
 
 POLICIES: dict[str, UploadPolicy] = {
     "property_image": UploadPolicy("property_image", True, 10 * _MB, _IMAGES),
+    "property_video": UploadPolicy("property_video", True, 100 * _MB, _VIDEOS),
     "avatar": UploadPolicy("avatar", True, 10 * _MB, _IMAGES),
     "roommate_photo": UploadPolicy("roommate_photo", True, 10 * _MB, _IMAGES),
     "id_document": UploadPolicy(
         "id_document", False, 20 * _MB, _IMAGES | frozenset({"application/pdf"})
     ),
     "inspection_photo": UploadPolicy("inspection_photo", False, 10 * _MB, _IMAGES),
-    "inspection_video": UploadPolicy(
-        "inspection_video",
-        False,
-        100 * _MB,
-        frozenset({"video/mp4", "video/webm", "video/quicktime"}),
-    ),
+    "inspection_video": UploadPolicy("inspection_video", False, 100 * _MB, _VIDEOS),
     "chat_attachment": UploadPolicy(
         "chat_attachment",
         False,

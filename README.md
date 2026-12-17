@@ -59,6 +59,7 @@ The factory uses R2 when `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, both bucket
 | Purpose | Bucket | Max | Content types |
 |---------|--------|-----|----------------|
 | `property_image` | public | 10 MB | jpeg, png, webp |
+| `property_video` | public | 100 MB | mp4, webm, quicktime |
 | `avatar` | public | 10 MB | jpeg, png, webp |
 | `roommate_photo` | public | 10 MB | jpeg, png, webp |
 | `id_document` | private | 20 MB | jpeg, png, webp, pdf |
