@@ -5,6 +5,7 @@ from datetime import datetime
 from decimal import Decimal
 
 from sqlalchemy import (
+    Boolean,
     DateTime,
     ForeignKey,
     Index,
@@ -14,6 +15,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     func,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -54,6 +56,23 @@ class Property(Base):
     rent_frequency: Mapped[str] = mapped_column(String(32), default="annually")
     bedrooms: Mapped[int | None] = mapped_column(Integer, nullable=True)
     bathrooms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Rooms/units in this listing. Existing rows are single-unit (1 and 1).
+    # A rent payment decrements available_units; the listing stays published
+    # until available_units reaches 0.
+    total_units: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default=text("1")
+    )
+    available_units: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default=text("1")
+    )
+    toilets: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Same NGN integer as rent_amount. Null when the landlord did not set one.
+    service_charge: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Calendar date from the listing wizard (YYYY-MM-DD), same string style as
+    # rent period fields. Null when move-in date was not collected.
+    available_from: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    furnished: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    video_url: Mapped[str | None] = mapped_column(String(2048), nullable=True)
     amenities_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     verification_status: Mapped[str] = mapped_column(String(32), default="unverified")
     published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

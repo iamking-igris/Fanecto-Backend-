@@ -14,7 +14,7 @@ from app.models.platform import Notification, RentPaymentRequest
 from app.models.property import Property
 from app.models.user import User
 from app.services.inspection_finance import rental_platform_fee
-from app.services.property_status import STATUS_PUBLISHED, mark_property_rented
+from app.services.property_status import STATUS_PUBLISHED, STATUS_RENTED, mark_property_rented
 
 
 async def create_rent_request(
@@ -91,6 +91,8 @@ async def pay_rent_request(
         raise ConflictError("This property is already rented")
     if prop.status != STATUS_PUBLISHED:
         raise ConflictError("Rent can only be paid for a published listing")
+    if prop.available_units < 1:
+        raise ConflictError("No units are available on this listing")
 
     provider = get_payment_provider()
     reference = f"rent-{uuid.uuid4()}"
@@ -132,15 +134,17 @@ async def pay_rent_request(
     )
     # Same transaction as the captured rental payment. Inspection and roommate
     # payments do not come through here. A retry of an already-paid request
-    # never reaches this line. mark_property_rented itself is idempotent for
-    # a future webhook that delivers the same success twice.
+    # never reaches this line. While units remain, this decrements
+    # available_units and leaves the listing published. The last unit marks
+    # it rented. A second call after the listing is rented does not notify
+    # again or replace the renter.
     rented = await mark_property_rented(
         db,
         property_id=req.property_id,
         renter_user_id=user.id,
         rented_at=req.paid_at,
     )
-    if rented.rented_by_user_id != user.id:
+    if rented.status == STATUS_RENTED and rented.rented_by_user_id != user.id:
         raise ConflictError("This property is already rented")
     await db.flush()
     return payment

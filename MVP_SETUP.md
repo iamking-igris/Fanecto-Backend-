@@ -89,6 +89,6 @@ After filling keys, restart the server. No code rewrite required for the factory
 - Rent fee: **5%**
 - Inspection split: **20% Fanecto / 80% inspector**
 - Roommate connection: **₦3,000** (payment ≠ acceptance)
-- Inspection chat unlocks **only after payment**
+- Rental chat is available on a published listing without an inspection. Inspection chat unlocks **only after payment**
 - Quote: student can only **accept** or **decline**
 - Property access needs landlord/authorized agent approval

@@ -18,6 +18,14 @@ class MessageCreate(BaseModel):
     body: str = Field(min_length=1, max_length=5000)
 
 
+class RentalConversationCreate(BaseModel):
+    """Open a rental chat on a published listing. Inspection is not required."""
+
+    property_id: str = Field(min_length=1, max_length=36)
+    # Stored only when this call creates the conversation.
+    body: str | None = Field(default=None, max_length=5000)
+
+
 class ConversationOut(BaseModel):
     id: str
     context: str
@@ -43,6 +51,26 @@ class MessageOut(BaseModel):
     created_at: object
 
     model_config = {"from_attributes": True}
+
+
+async def _conversation_out(db: AsyncSession, conv) -> dict:
+    if conv.created_at is None:
+        await db.refresh(conv, attribute_names=["created_at"])
+    rows = await db.execute(
+        select(ConversationParticipant.user_id).where(
+            ConversationParticipant.conversation_id == conv.id
+        )
+    )
+    return {
+        "id": conv.id,
+        "context": conv.context,
+        "property_id": conv.property_id,
+        "inspection_id": conv.inspection_id,
+        "roommate_listing_id": conv.roommate_listing_id,
+        "restricted": conv.restricted,
+        "created_at": conv.created_at,
+        "participant_ids": [row[0] for row in rows.all()],
+    }
 
 
 @router.get("/conversations", response_model=list[ConversationOut])
@@ -75,6 +103,27 @@ async def conversations(
         }
         for c in convs
     ]
+
+
+@router.post("/conversations", response_model=ConversationOut)
+async def open_rental_conversation(
+    body: RentalConversationCreate,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Start or return the rental chat between the caller and the landlord.
+
+    Any authenticated user who does not own the listing can open this for a
+    published property. No paid inspection or rent request is required.
+    Calling it again returns the existing conversation.
+    """
+    conv = await messaging_service.open_rental_conversation(
+        db,
+        user=user,
+        property_id=body.property_id.strip(),
+        body=body.body,
+    )
+    return await _conversation_out(db, conv)
 
 
 @router.get("/conversations/{conversation_id}", response_model=list[MessageOut])
