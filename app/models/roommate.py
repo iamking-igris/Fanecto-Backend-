@@ -3,7 +3,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, Integer, String, Text, func
+from sqlalchemy import JSON, Boolean, DateTime, Integer, String, Text, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database.base import Base
@@ -27,6 +27,16 @@ class RoommateListing(Base):
     amenities_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     gender_preference: Mapped[str | None] = mapped_column(String(32), nullable=True)
     move_in_date: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    school: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    campus: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    preferred_area: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    housing_type: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # Poster's own gender. Distinct from gender_preference (who they want to live with).
+    gender: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    age: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    occupation: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    level: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    images: Mapped[list | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()

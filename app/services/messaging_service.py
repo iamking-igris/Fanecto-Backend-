@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from sqlalchemy import select
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
@@ -125,6 +125,99 @@ async def open_rental_conversation(
         )
     await db.flush()
     return conv
+
+
+async def conversation_views(
+    db: AsyncSession, *, user: User, conversations: list[Conversation]
+) -> list[dict]:
+    """Serialize conversations with this caller's read state.
+
+    Participant ids, the caller's last_read_at, and unread counts are loaded
+    in two queries for the whole page (not once per conversation). Unread
+    messages are those sent by someone else after last_read_at, or every
+    message from someone else when the caller has never marked the thread read.
+    """
+    if not conversations:
+        return []
+    conv_ids = [conv.id for conv in conversations]
+    participant_rows = await db.execute(
+        select(
+            ConversationParticipant.conversation_id,
+            ConversationParticipant.user_id,
+            ConversationParticipant.last_read_at,
+        ).where(ConversationParticipant.conversation_id.in_(conv_ids))
+    )
+    participants: dict[str, list[str]] = {}
+    last_read: dict[str, object] = {}
+    for conv_id, participant_id, read_at in participant_rows.all():
+        participants.setdefault(conv_id, []).append(participant_id)
+        if participant_id == user.id:
+            last_read[conv_id] = read_at
+
+    # Join is restricted to the caller's participant row (unique per
+    # conversation), so the count is not multiplied by other participants.
+    unread_rows = await db.execute(
+        select(Message.conversation_id, func.count())
+        .join(
+            ConversationParticipant,
+            and_(
+                ConversationParticipant.conversation_id == Message.conversation_id,
+                ConversationParticipant.user_id == user.id,
+            ),
+        )
+        .where(
+            Message.conversation_id.in_(conv_ids),
+            Message.sender_id != user.id,
+            or_(
+                ConversationParticipant.last_read_at.is_(None),
+                Message.created_at > ConversationParticipant.last_read_at,
+            ),
+        )
+        .group_by(Message.conversation_id)
+    )
+    unread = {conv_id: int(count) for conv_id, count in unread_rows.all()}
+    return [
+        {
+            "id": conv.id,
+            "context": conv.context,
+            "property_id": conv.property_id,
+            "inspection_id": conv.inspection_id,
+            "roommate_listing_id": conv.roommate_listing_id,
+            "restricted": conv.restricted,
+            "created_at": conv.created_at,
+            "participant_ids": participants.get(conv.id, []),
+            "unread_count": unread.get(conv.id, 0),
+            "last_read_at": last_read.get(conv.id),
+        }
+        for conv in conversations
+    ]
+
+
+async def mark_conversation_read(
+    db: AsyncSession, *, user: User, conversation_id: str
+) -> ConversationParticipant:
+    conv = await db.get(Conversation, conversation_id)
+    if conv is None:
+        raise NotFoundError("Conversation not found")
+    result = await db.execute(
+        select(ConversationParticipant).where(
+            ConversationParticipant.conversation_id == conversation_id,
+            ConversationParticipant.user_id == user.id,
+        )
+    )
+    participant = result.scalar_one_or_none()
+    if participant is None:
+        raise ForbiddenError("Not a participant in this conversation")
+    # Same clock as message.created_at (server now()), so the unread comparison
+    # stays consistent on SQLite and PostgreSQL.
+    await db.execute(
+        update(ConversationParticipant)
+        .where(ConversationParticipant.id == participant.id)
+        .values(last_read_at=func.now())
+    )
+    await db.flush()
+    await db.refresh(participant)
+    return participant
 
 
 async def list_conversations(db: AsyncSession, *, user: User) -> list[Conversation]:

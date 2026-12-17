@@ -29,6 +29,15 @@ async def create_listing(
     amenities_json: str | None = None,
     gender_preference: str | None = None,
     move_in_date: str | None = None,
+    school: str | None = None,
+    campus: str | None = None,
+    preferred_area: str | None = None,
+    housing_type: str | None = None,
+    gender: str | None = None,
+    age: int | None = None,
+    occupation: str | None = None,
+    level: str | None = None,
+    images: list[str] | None = None,
 ) -> RoommateListing:
     if not is_seeker_role(user.role):
         raise ForbiddenError("Only students and apartment seekers can post roommate listings")
@@ -45,20 +54,61 @@ async def create_listing(
         amenities_json=amenities_json,
         gender_preference=gender_preference,
         move_in_date=move_in_date,
+        school=school,
+        campus=campus,
+        preferred_area=preferred_area,
+        housing_type=housing_type,
+        gender=gender,
+        age=age,
+        occupation=occupation,
+        level=level,
+        images=images,
     )
     db.add(listing)
     await db.flush()
+    if listing.created_at is None:
+        await db.refresh(listing, attribute_names=["created_at"])
     return listing
 
 
-async def list_listings(db: AsyncSession, *, status: str = "active", limit: int = 50) -> list[RoommateListing]:
+async def list_listings(
+    db: AsyncSession,
+    *,
+    status: str | None = "active",
+    creator_id: str | None = None,
+    limit: int = 50,
+) -> list[RoommateListing]:
+    query = select(RoommateListing)
+    if creator_id is not None:
+        # An owner's own list includes paused and closed rows.
+        query = query.where(RoommateListing.creator_id == creator_id)
+    elif status is not None:
+        query = query.where(RoommateListing.status == status)
     result = await db.execute(
-        select(RoommateListing)
-        .where(RoommateListing.status == status)
-        .order_by(RoommateListing.created_at.desc())
-        .limit(limit)
+        query.order_by(RoommateListing.created_at.desc()).limit(limit)
     )
     return list(result.scalars().all())
+
+
+async def update_listing(
+    db: AsyncSession,
+    *,
+    user: User,
+    listing_id: str,
+    updates: dict,
+) -> RoommateListing:
+    listing = await db.get(RoommateListing, listing_id)
+    if listing is None:
+        raise NotFoundError("Listing not found")
+    if listing.creator_id != user.id:
+        raise ForbiddenError("Only the listing owner can update this listing")
+    for key, value in updates.items():
+        if key in {"title", "location"} and isinstance(value, str):
+            value = value.strip()
+        setattr(listing, key, value)
+    listing.updated_at = datetime.now(timezone.utc)
+    await db.flush()
+    return listing
 
 
 async def request_connection(

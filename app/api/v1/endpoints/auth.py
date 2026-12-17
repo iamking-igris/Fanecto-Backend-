@@ -2,13 +2,15 @@ from fastapi import APIRouter, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user
-from app.core.exceptions import ConflictError
+from app.core.exceptions import ConflictError, ValidationAppError
 from app.database.session import get_db
 from app.integrations.google.oauth import build_google_auth_start
 from app.models.user import User
 from app.schemas.auth import (
     IdentityVerificationRequest,
     LoginRequest,
+    PasswordChangeRequest,
+    PasswordChangeResponse,
     ProfileUpdate,
     RegisterRequest,
     TokenResponse,
@@ -43,7 +45,14 @@ async def update_me(
     # exclude_unset: only fields the client actually sent are applied.
     # ProfileUpdate simply does not contain role/email/status fields, so they
     # can never be set here (unknown keys are ignored by pydantic).
-    for field, value in body.model_dump(exclude_unset=True).items():
+    updates = body.model_dump(exclude_unset=True)
+    fee_min = updates["inspector_fee_min"] if "inspector_fee_min" in updates else user.inspector_fee_min
+    fee_max = updates["inspector_fee_max"] if "inspector_fee_max" in updates else user.inspector_fee_max
+    if fee_min is not None and fee_max is not None and fee_min > fee_max:
+        raise ValidationAppError(
+            "inspector_fee_min must be less than or equal to inspector_fee_max"
+        )
+    for field, value in updates.items():
         setattr(user, field, value)
     await db.flush()
     return UserPublic.model_validate(user)
@@ -57,9 +66,26 @@ async def identity_verification(
 ) -> UserPublic:
     if user.verification_status == "verified":
         raise ConflictError("Already verified")
+    updates = {} if body is None else body.model_dump(exclude_unset=True)
+    if "document_object_key" in updates:
+        key = updates["document_object_key"]
+        user.identity_document_object_key = (
+            None if key is None else auth_service.validated_identity_document_key(key, user)
+        )
+    if "document_label" in updates:
+        user.identity_document_label = updates["document_label"]
     user.verification_status = "pending"
     await db.flush()
     return UserPublic.model_validate(user)
+
+
+@router.post("/password/change", response_model=PasswordChangeResponse)
+async def change_password(
+    body: PasswordChangeRequest,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> PasswordChangeResponse:
+    return await auth_service.change_password(db, user, body)
 
 
 @router.get("/google")
