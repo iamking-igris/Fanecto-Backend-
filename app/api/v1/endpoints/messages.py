@@ -2,12 +2,10 @@ from datetime import datetime
 
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user
 from app.database.session import get_db
-from app.models.messaging import ConversationParticipant
 from app.models.user import User
 from app.services import messaging_service
 
@@ -38,8 +36,15 @@ class ConversationOut(BaseModel):
     # and identify the other party.
     created_at: datetime
     participant_ids: list[str] = []
+    unread_count: int = 0
+    last_read_at: datetime | None = None
 
     model_config = {"from_attributes": True}
+
+
+class ConversationReadOut(BaseModel):
+    conversation_id: str
+    last_read_at: datetime
 
 
 class MessageOut(BaseModel):
@@ -53,24 +58,11 @@ class MessageOut(BaseModel):
     model_config = {"from_attributes": True}
 
 
-async def _conversation_out(db: AsyncSession, conv) -> dict:
+async def _conversation_out(db: AsyncSession, conv, user: User) -> dict:
     if conv.created_at is None:
         await db.refresh(conv, attribute_names=["created_at"])
-    rows = await db.execute(
-        select(ConversationParticipant.user_id).where(
-            ConversationParticipant.conversation_id == conv.id
-        )
-    )
-    return {
-        "id": conv.id,
-        "context": conv.context,
-        "property_id": conv.property_id,
-        "inspection_id": conv.inspection_id,
-        "roommate_listing_id": conv.roommate_listing_id,
-        "restricted": conv.restricted,
-        "created_at": conv.created_at,
-        "participant_ids": [row[0] for row in rows.all()],
-    }
+    views = await messaging_service.conversation_views(db, user=user, conversations=[conv])
+    return views[0]
 
 
 @router.get("/conversations", response_model=list[ConversationOut])
@@ -79,30 +71,7 @@ async def conversations(
     user: User = Depends(get_current_user),
 ):
     convs = await messaging_service.list_conversations(db, user=user)
-    if not convs:
-        return []
-    conv_ids = [c.id for c in convs]
-    rows = await db.execute(
-        select(ConversationParticipant.conversation_id, ConversationParticipant.user_id).where(
-            ConversationParticipant.conversation_id.in_(conv_ids)
-        )
-    )
-    by_conv: dict[str, list[str]] = {}
-    for conv_id, participant_id in rows.all():
-        by_conv.setdefault(conv_id, []).append(participant_id)
-    return [
-        {
-            "id": c.id,
-            "context": c.context,
-            "property_id": c.property_id,
-            "inspection_id": c.inspection_id,
-            "roommate_listing_id": c.roommate_listing_id,
-            "restricted": c.restricted,
-            "created_at": c.created_at,
-            "participant_ids": by_conv.get(c.id, []),
-        }
-        for c in convs
-    ]
+    return await messaging_service.conversation_views(db, user=user, conversations=convs)
 
 
 @router.post("/conversations", response_model=ConversationOut)
@@ -123,7 +92,23 @@ async def open_rental_conversation(
         property_id=body.property_id.strip(),
         body=body.body,
     )
-    return await _conversation_out(db, conv)
+    return await _conversation_out(db, conv, user)
+
+
+@router.post("/conversations/{conversation_id}/read", response_model=ConversationReadOut)
+async def mark_conversation_read(
+    conversation_id: str,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Mark the caller's place in this thread. Other participants are unchanged."""
+    participant = await messaging_service.mark_conversation_read(
+        db, user=user, conversation_id=conversation_id
+    )
+    return {
+        "conversation_id": participant.conversation_id,
+        "last_read_at": participant.last_read_at,
+    }
 
 
 @router.get("/conversations/{conversation_id}", response_model=list[MessageOut])

@@ -3,11 +3,25 @@ from __future__ import annotations
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.exceptions import ConflictError, ForbiddenError, UnauthorizedError, ValidationAppError
+from app.core.exceptions import (
+    ConflictError,
+    FanectoError,
+    ForbiddenError,
+    UnauthorizedError,
+    ValidationAppError,
+)
 from app.core.permissions import Role
 from app.core.security import create_access_token, hash_password, verify_password
+from app.integrations.storage.purposes import InvalidObjectKey, parse_object_key
 from app.models.user import User
-from app.schemas.auth import LoginRequest, RegisterRequest, TokenResponse, UserPublic
+from app.schemas.auth import (
+    LoginRequest,
+    PasswordChangeRequest,
+    PasswordChangeResponse,
+    RegisterRequest,
+    TokenResponse,
+    UserPublic,
+)
 
 PUBLIC_REGISTER_ROLES = {
     Role.STUDENT.value,
@@ -43,6 +57,8 @@ async def register_user(db: AsyncSession, data: RegisterRequest) -> TokenRespons
     )
     db.add(user)
     await db.flush()
+    if user.created_at is None:
+        await db.refresh(user, attribute_names=["created_at"])
     token = create_access_token(user_id=user.id, role=user.role)  # type: ignore[arg-type]
     return TokenResponse(access_token=token, user=UserPublic.model_validate(user))
 
@@ -56,3 +72,30 @@ async def login_user(db: AsyncSession, data: LoginRequest) -> TokenResponse:
         raise ForbiddenError("Account suspended")
     token = create_access_token(user_id=user.id, role=user.role)  # type: ignore[arg-type]
     return TokenResponse(access_token=token, user=UserPublic.model_validate(user))
+
+
+def validated_identity_document_key(key: str, user: User) -> str:
+    """Accept only an id_document object key owned by this user.
+
+    Malformed keys and any other upload purpose are 422. A well-formed
+    id_document key that belongs to someone else is 403.
+    """
+    try:
+        parsed = parse_object_key(key)
+    except InvalidObjectKey as exc:
+        raise ValidationAppError(str(exc)) from None
+    if parsed.purpose != "id_document":
+        raise ValidationAppError("Identity document must be an id_document upload")
+    if parsed.owner_id != user.id:
+        raise ForbiddenError("Identity document must belong to the current user")
+    return parsed.key
+
+
+async def change_password(
+    db: AsyncSession, user: User, data: PasswordChangeRequest
+) -> PasswordChangeResponse:
+    if not user.password_hash or not verify_password(data.current_password, user.password_hash):
+        raise FanectoError("Current password is incorrect")
+    user.password_hash = hash_password(data.new_password)
+    await db.flush()
+    return PasswordChangeResponse(ok=True)

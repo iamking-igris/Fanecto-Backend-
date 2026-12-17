@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from pydantic import BaseModel, EmailStr, Field, model_validator
+from datetime import datetime
+
+from pydantic import BaseModel, EmailStr, Field, field_validator, model_validator
 
 from app.integrations.storage.factory import stored_object_url
 
@@ -35,10 +37,46 @@ class ProfileUpdate(BaseModel):
     phone: str | None = None
     display_name: str | None = Field(default=None, min_length=1, max_length=200)
     avatar_object_key: str | None = None
+    bio: str | None = Field(default=None, max_length=1000)
+    school: str | None = Field(default=None, max_length=200)
+    campus: str | None = Field(default=None, max_length=200)
+    area: str | None = Field(default=None, max_length=128)
+    city: str | None = Field(default=None, max_length=128)
+    inspector_fee_min: int | None = Field(default=None, ge=0)
+    inspector_fee_max: int | None = Field(default=None, ge=0)
+
+    @field_validator("bio", "school", "campus", "area", "city", mode="before")
+    @classmethod
+    def _blank_profile_text_to_none(cls, value: object) -> object:
+        """Explicit null or a blank string clears the column. Omitted fields stay unset."""
+        if value is None:
+            return None
+        if isinstance(value, str) and value.strip() == "":
+            return None
+        return value
 
 
 class IdentityVerificationRequest(BaseModel):
-    document_label: str | None = None
+    document_label: str | None = Field(default=None, max_length=200)
+    document_object_key: str | None = Field(default=None, max_length=512)
+
+    @field_validator("document_label", "document_object_key", mode="before")
+    @classmethod
+    def _blank_to_none(cls, value: object) -> object:
+        if value is None:
+            return None
+        if isinstance(value, str) and value.strip() == "":
+            return None
+        return value
+
+
+class PasswordChangeRequest(BaseModel):
+    current_password: str = Field(min_length=1, max_length=128)
+    new_password: str = Field(min_length=6, max_length=128)
+
+
+class PasswordChangeResponse(BaseModel):
+    ok: bool = True
 
 
 class TokenResponse(BaseModel):
@@ -58,30 +96,63 @@ class UserPublic(BaseModel):
     first_name: str | None = None
     last_name: str | None = None
     phone: str | None = None
+    bio: str | None = None
+    school: str | None = None
+    campus: str | None = None
+    area: str | None = None
+    city: str | None = None
     avatar_url: str | None = None
     inspector_activated: bool = False
+    inspector_fee_min: int | None = None
+    inspector_fee_max: int | None = None
+    identity_document_label: str | None = None
+    identity_document_on_file: bool = False
+    created_at: datetime
 
     model_config = {"from_attributes": True}
 
     @model_validator(mode="before")
     @classmethod
     def _compute_avatar_url(cls, data: object) -> object:
-        """avatar_url is derived from avatar_object_key (no DB column), so it must
-        be computed here for both ORM User objects and plain dicts."""
+        """avatar_url and identity_document_on_file are derived (no public columns).
+
+        identity_document_object_key is copied onto the payload so AdminUserPublic
+        can expose it. UserPublic does not declare that field, so public responses
+        drop it.
+        """
         if isinstance(data, cls):
             return data
         if isinstance(data, dict):
             payload = dict(data)
             if payload.get("avatar_url") is None:
                 payload["avatar_url"] = _avatar_url(payload.get("avatar_object_key"))
+            # Recompute from the key when the caller still has it. A public dump
+            # has already dropped the key and carries identity_document_on_file.
+            if "identity_document_object_key" in payload:
+                payload["identity_document_on_file"] = bool(
+                    payload.get("identity_document_object_key")
+                )
+            elif "identity_document_on_file" not in payload:
+                payload["identity_document_on_file"] = False
             return payload
+        computed = {"avatar_url", "identity_document_on_file"}
         payload = {
             name: getattr(data, name)
             for name in cls.model_fields
-            if name != "avatar_url" and hasattr(data, name)
+            if name not in computed and hasattr(data, name)
         }
         payload["avatar_url"] = _avatar_url(getattr(data, "avatar_object_key", None))
+        document_key = getattr(data, "identity_document_object_key", None)
+        payload["identity_document_on_file"] = bool(document_key)
+        if hasattr(data, "identity_document_object_key"):
+            payload["identity_document_object_key"] = document_key
         return payload
+
+
+class AdminUserPublic(UserPublic):
+    """Admin user payloads include the stored identity-document object key."""
+
+    identity_document_object_key: str | None = None
 
 
 TokenResponse.model_rebuild()

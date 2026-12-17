@@ -30,6 +30,14 @@ async def dashboard_stats(db: AsyncSession, *, user: User) -> dict:
     }
 
 
+async def list_audit_logs(db: AsyncSession, *, user: User, limit: int = 100) -> list[AuditLog]:
+    _require_admin(user)
+    result = await db.execute(
+        select(AuditLog).order_by(AuditLog.created_at.desc()).limit(limit)
+    )
+    return list(result.scalars().all())
+
+
 async def list_users(db: AsyncSession, *, user: User, limit: int = 100) -> list[User]:
     _require_admin(user)
     result = await db.execute(select(User).order_by(User.created_at.desc()).limit(limit))

@@ -1,17 +1,46 @@
 from datetime import datetime
+from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, Depends, Header, Query
+from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user, require_roles
 from app.database.session import get_db
+from app.integrations.storage.factory import stored_object_url
 from app.models.roommate import RoommateConnection
 from app.models.user import User
 from app.services import roommate_service
 
 router = APIRouter(prefix="/roommates", tags=["roommates"])
+
+ImageUrl = Annotated[str, Field(min_length=1, max_length=2048)]
+
+_CLEARABLE_TEXT = (
+    "school",
+    "campus",
+    "preferred_area",
+    "housing_type",
+    "gender",
+    "occupation",
+    "level",
+)
+
+
+def _creator_avatar_url(object_key: str | None) -> str | None:
+    """Same public URL UserPublic derives from avatar_object_key."""
+    if not object_key:
+        return None
+    return stored_object_url(object_key)
+
+
+def _blank_to_none(value: object) -> object:
+    if value is None:
+        return None
+    if isinstance(value, str) and value.strip() == "":
+        return None
+    return value
 
 
 class ListingCreate(BaseModel):
@@ -23,6 +52,57 @@ class ListingCreate(BaseModel):
     amenities_json: str | None = None
     gender_preference: str | None = None
     move_in_date: str | None = None
+    school: str | None = Field(default=None, max_length=200)
+    campus: str | None = Field(default=None, max_length=200)
+    preferred_area: str | None = Field(default=None, max_length=200)
+    housing_type: str | None = Field(default=None, max_length=64)
+    gender: str | None = Field(default=None, max_length=32)
+    age: int | None = Field(default=None, ge=16, le=100)
+    occupation: str | None = Field(default=None, max_length=120)
+    level: str | None = Field(default=None, max_length=64)
+    images: list[ImageUrl] | None = Field(default=None, max_length=8)
+
+    @field_validator(*_CLEARABLE_TEXT, mode="before")
+    @classmethod
+    def _clear_blank_text(cls, value: object) -> object:
+        return _blank_to_none(value)
+
+
+class ListingUpdate(BaseModel):
+    """Partial update. Omitted fields are left unchanged; explicit null clears nullables."""
+
+    title: str | None = Field(default=None, min_length=3, max_length=300)
+    location: str | None = None
+    contribution_ngn: int | None = Field(default=None, ge=0)
+    roommates_wanted: int | None = Field(default=None, ge=1, le=10)
+    description: str | None = None
+    amenities_json: str | None = None
+    gender_preference: str | None = None
+    move_in_date: str | None = None
+    school: str | None = Field(default=None, max_length=200)
+    campus: str | None = Field(default=None, max_length=200)
+    preferred_area: str | None = Field(default=None, max_length=200)
+    housing_type: str | None = Field(default=None, max_length=64)
+    gender: str | None = Field(default=None, max_length=32)
+    age: int | None = Field(default=None, ge=16, le=100)
+    occupation: str | None = Field(default=None, max_length=120)
+    level: str | None = Field(default=None, max_length=64)
+    images: list[ImageUrl] | None = Field(default=None, max_length=8)
+    status: Literal["active", "paused", "closed"] | None = None
+
+    @field_validator(*_CLEARABLE_TEXT, mode="before")
+    @classmethod
+    def _clear_blank_text(cls, value: object) -> object:
+        return _blank_to_none(value)
+
+    @model_validator(mode="after")
+    def _reject_null_required(self) -> "ListingUpdate":
+        for name in ("title", "location", "contribution_ngn", "roommates_wanted"):
+            if name in self.model_fields_set and getattr(self, name) is None:
+                raise ValueError(f"{name} cannot be null")
+        if "status" in self.model_fields_set and self.status is None:
+            raise ValueError("status must be active, paused, or closed")
+        return self
 
 
 class ListingOut(BaseModel):
@@ -33,14 +113,23 @@ class ListingOut(BaseModel):
     contribution_ngn: int
     roommates_wanted: int
     status: str
-    # Existing roommate_listings columns exposed additively (no schema change)
-    # plus the creator's display_name, resolved by the endpoint.
+    # Creator display_name and creator_avatar_url are resolved by the endpoint.
     description: str | None = None
     amenities_json: str | None = None
     gender_preference: str | None = None
     move_in_date: str | None = None
+    school: str | None = None
+    campus: str | None = None
+    preferred_area: str | None = None
+    housing_type: str | None = None
+    gender: str | None = None
+    age: int | None = None
+    occupation: str | None = None
+    level: str | None = None
+    images: list[str] | None = None
     created_at: datetime
     display_name: str | None = None
+    creator_avatar_url: str | None = None
 
     model_config = {"from_attributes": True}
 
@@ -65,23 +154,36 @@ class DecisionBody(BaseModel):
     accept: bool
 
 
-async def _attach_display_names(db: AsyncSession, listings: list) -> None:
-    """Resolve each listing's creator display_name (single batched query)."""
+async def _attach_creators(db: AsyncSession, listings: list) -> None:
+    """Resolve each creator's display_name and avatar URL in one query."""
     creator_ids = {listing.creator_id for listing in listings}
     if not creator_ids:
         return
     rows = await db.execute(
-        select(User.id, User.display_name).where(User.id.in_(creator_ids))
+        select(User.id, User.display_name, User.avatar_object_key).where(User.id.in_(creator_ids))
     )
-    names = {uid: name for uid, name in rows.all()}
+    creators = {uid: (name, key) for uid, name, key in rows.all()}
     for listing in listings:
-        listing.display_name = names.get(listing.creator_id)
+        name, key = creators.get(listing.creator_id, (None, None))
+        listing.display_name = name
+        listing.creator_avatar_url = _creator_avatar_url(key)
 
 
 @router.get("/listings", response_model=list[ListingOut])
-async def listings(db: AsyncSession = Depends(get_db)):
-    rows = await roommate_service.list_listings(db)
-    await _attach_display_names(db, rows)
+async def listings(
+    db: AsyncSession = Depends(get_db),
+    mine: bool = Query(
+        default=False,
+        description="When true, return the caller's listings in every status. Requires auth.",
+    ),
+    authorization: str | None = Header(default=None),
+):
+    if mine:
+        user = await get_current_user(authorization=authorization, db=db)
+        rows = await roommate_service.list_listings(db, status=None, creator_id=user.id)
+    else:
+        rows = await roommate_service.list_listings(db)
+    await _attach_creators(db, rows)
     return rows
 
 
@@ -92,7 +194,25 @@ async def create_listing(
     user: User = Depends(require_roles("student", "seeker")),
 ):
     listing = await roommate_service.create_listing(db, user=user, **body.model_dump())
-    listing.display_name = user.display_name
+    await _attach_creators(db, [listing])
+    return listing
+
+
+@router.patch("/listings/{listing_id}", response_model=ListingOut)
+async def update_listing(
+    listing_id: str,
+    body: ListingUpdate,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Owner-only partial update, including status active|paused|closed."""
+    listing = await roommate_service.update_listing(
+        db,
+        user=user,
+        listing_id=listing_id,
+        updates=body.model_dump(exclude_unset=True),
+    )
+    await _attach_creators(db, [listing])
     return listing
 
 
