@@ -97,3 +97,32 @@ def test_message_likes_replies_and_shared_pin(client):
     other_endpoint = f"/api/v1/messages/conversations/{other}"
     assert client.post(other_endpoint, headers=_headers(landlord), json={"body": "wrong chat", "reply_to_id": mid}).status_code == 404
     assert client.put(f"{other_endpoint}/messages/{mid}/pin", headers=_headers(landlord), json={"pinned": True}).status_code == 404
+
+
+def test_chat_profiles_are_scoped_and_use_only_owned_avatars(client):
+    landlord, owner = _register(client, "landlord")
+    student, peer = _register(client, "student")
+    outsider, _ = _register(client, "student")
+    prop = _create_property(client, landlord)
+    assert client.post(f"/api/v1/properties/{prop['id']}/publish", headers=_headers(landlord)).is_success
+    slot = client.post("/api/v1/uploads/presign", headers=_headers(landlord),
+                       json={"purpose": "avatar", "content_type": "image/png"}).json()
+    avatar = {"avatar_object_key": slot["object_key"]}
+    profile = client.patch("/api/v1/auth/me", headers=_headers(landlord), json=avatar).json()
+    path = "/api/v1/messages/conversations"
+    chat = client.post(path, headers=_headers(student), json={"property_id": prop["id"]}).json()
+    profiles = chat["participant_profiles"]
+    assert set(profiles) == {owner, peer}
+    assert profiles[owner] == {
+        "role": "landlord", "avatar_url": profile["avatar_url"],
+        "identity_verified": False, "fanecto_verified": False, "created_at": profile["created_at"],
+    }
+    assert profiles[owner]["avatar_url"].endswith(slot["object_key"])
+    assert profiles[peer]["avatar_url"] is None
+    assert client.get(path, headers=_headers(outsider)).json() == []
+    assert client.get(path, headers=_headers(landlord)).json()[0]["participant_profiles"] == profiles
+    # Legacy / untrusted profile keys must not enable impersonation or leak private keys.
+    from app.services.messaging_service import _participant_avatar
+    assert _participant_avatar(peer, slot["object_key"]) is None
+    assert _participant_avatar(owner, slot["object_key"].replace("avatar/", "id_document/")) is None
+    assert _participant_avatar(owner, "invalid") is None
