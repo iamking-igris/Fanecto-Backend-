@@ -50,6 +50,8 @@ _EXTENSIONS = {
     "video/quicktime": "mov",
     "audio/mpeg": "mp3",
     "audio/mp4": "m4a",
+    "audio/webm": "weba",
+    "audio/ogg": "ogg",
 }
 
 
@@ -84,6 +86,8 @@ POLICIES: dict[str, UploadPolicy] = {
                 "video/webm",
                 "audio/mpeg",
                 "audio/mp4",
+                "audio/webm",
+                "audio/ogg",
             }
         ),
     ),
