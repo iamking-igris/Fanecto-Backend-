@@ -3,7 +3,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, Integer, String, Text, func
+from sqlalchemy import Boolean, DateTime, Index, Integer, String, Text, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database.base import Base
@@ -28,6 +28,8 @@ class Notification(Base):
 
 class Review(Base):
     __tablename__ = "reviews"
+    __table_args__ = (Index("uq_provider_work", "target_user_id", "work_id", unique=True),)
+    work_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
     author_id: Mapped[str] = mapped_column(String(36), index=True)

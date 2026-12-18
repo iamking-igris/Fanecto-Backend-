@@ -25,6 +25,7 @@ class QuoteRespondRequest(BaseModel):
 
 
 class InspectionPublic(BaseModel):
+    client_rating: int | None = None
     id: str
     property_id: str
     seeker_id: str

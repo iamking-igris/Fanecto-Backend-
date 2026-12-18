@@ -74,7 +74,7 @@ async def pay_rent_request(
     user: User,
     request_id: str,
 ) -> Payment:
-    req = await db.get(RentPaymentRequest, request_id)
+    req = await db.get(RentPaymentRequest, request_id, with_for_update=True)
     if not req:
         raise NotFoundError("Payment request not found")
     if req.to_user_id != user.id:
@@ -108,13 +108,16 @@ async def pay_rent_request(
         raise ConflictError("Payment not completed")
 
     payment = Payment(
+        id=str(uuid.uuid4()),
+        rental_owner_id=prop.owner_user_id,
+        rental_agent_id=prop.agent_user_id,
         kind="rental",
         payer_id=user.id,
         amount=req.total_payable,
         status="captured",
         provider=provider.name,
         provider_reference=intent.reference,
-        idempotency_key=f"rent-{request_id}-{uuid.uuid4()}",
+        idempotency_key=f"rent-{request_id}",
         property_id=req.property_id,
         fanecto_fee=req.fanecto_fee,
         inspector_share=0,

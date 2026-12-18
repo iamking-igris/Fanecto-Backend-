@@ -8,6 +8,7 @@ from app.api.v1.endpoints import (
     notifications,
     payments,
     properties,
+    profiles,
     roommates,
     support,
     uploads,
@@ -17,6 +18,7 @@ from app.api.v1.endpoints import (
 api_router = APIRouter()
 api_router.include_router(auth.router)
 api_router.include_router(properties.router)
+api_router.include_router(profiles.router)
 api_router.include_router(inspections.router)
 api_router.include_router(messages.router)
 api_router.include_router(roommates.router)
