@@ -1,12 +1,16 @@
 from __future__ import annotations
 
-from sqlalchemy import and_, func, or_, select, update
+import json
+
+from sqlalchemy import and_, case, delete, func, or_, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from app.core.exceptions import ConflictError, ForbiddenError, NotFoundError, ValidationAppError
 from app.models.inspection import Inspection
-from app.models.messaging import Conversation, ConversationParticipant, Message
+from app.models.messaging import Conversation, ConversationParticipant, Message, MessageLike, MessageReply, ConversationPin
 from app.models.property import Property
 from app.models.roommate import RoommateConnection
 from app.models.user import User
@@ -184,6 +188,8 @@ async def conversation_views(
     unread = {conv_id: int(count) for conv_id, count in unread_rows.all()}
     activity_rows = await db.execute(select(Message.conversation_id, func.max(Message.created_at)).where(Message.conversation_id.in_(conv_ids)).group_by(Message.conversation_id))
     activity = dict(activity_rows.all())
+    pins = await db.execute(select(ConversationPin.conversation_id, Message).join(Message, Message.id == ConversationPin.message_id).where(ConversationPin.conversation_id.in_(conv_ids), Message.conversation_id == ConversationPin.conversation_id))
+    pinned = {cid: message_preview(message) for cid, message in pins.all()}
     return [
         {
             "id": conv.id,
@@ -199,6 +205,7 @@ async def conversation_views(
             "unread_count": unread.get(conv.id, 0),
             "last_read_at": last_read.get(conv.id),
             "peer_reads": peer_reads.get(conv.id, {}),
+            "pinned_message": pinned.get(conv.id),
         }
         for conv in conversations
     ]
@@ -251,17 +258,7 @@ async def list_conversations(db: AsyncSession, *, user: User) -> list[Conversati
     return list(result.scalars().all())
 
 
-async def send_message(
-    db: AsyncSession,
-    *,
-    user: User,
-    conversation_id: str,
-    body: str,
-    kind: str = "text",
-) -> Message:
-    body = (body or "").strip()
-    if not body:
-        raise ValidationAppError("Message body is required")
+async def require_open_conversation(db: AsyncSession, *, user: User, conversation_id: str) -> Conversation:
     if not await _user_in_conversation(db, conversation_id, user.id):
         raise ForbiddenError("Not a participant in this conversation")
 
@@ -291,6 +288,16 @@ async def send_message(
     if conv.restricted:
         raise ForbiddenError("This conversation is restricted")
 
+    return conv
+
+
+async def send_message(db: AsyncSession, *, user: User, conversation_id: str, body: str, kind: str = "text", reply_to_id: str | None = None) -> Message:
+    body = (body or "").strip()
+    if not body:
+        raise ValidationAppError("Message body is required")
+    await require_open_conversation(db, user=user, conversation_id=conversation_id)
+    if reply_to_id:
+        await require_message(db, conversation_id, reply_to_id)
     msg = Message(
         conversation_id=conversation_id,
         sender_id=user.id,
@@ -299,6 +306,9 @@ async def send_message(
     )
     db.add(msg)
     await db.flush()
+    if reply_to_id:
+        db.add(MessageReply(message_id=msg.id, reply_to_id=reply_to_id))
+        await db.flush()
     return msg
 
 
@@ -318,3 +328,60 @@ async def list_messages(
         .limit(limit)
     )
     return list(reversed(result.scalars().all()))
+
+
+def message_preview(message: Message) -> dict:
+    body = message.body
+    if message.kind == "attachment":
+        payload = json.loads(body)
+        body = payload.get("body") or ("Voice note" if any(a.get("mime_type", "").startswith("audio/") for a in payload.get("attachments", [])) else "Attachment")
+    return {"id": message.id, "sender_id": message.sender_id, "body": body[:200], "kind": message.kind}
+
+
+async def require_message(db: AsyncSession, conversation_id: str, message_id: str) -> Message:
+    msg = await db.get(Message, message_id)
+    if msg is None or msg.conversation_id != conversation_id or msg.kind not in {"text", "attachment"}:
+        raise NotFoundError("Message not found")
+    return msg
+
+
+async def message_metadata(db: AsyncSession, *, user: User, messages: list[Message]) -> dict:
+    if not messages:
+        return {}
+    ids = [m.id for m in messages]
+    likes = await db.execute(select(MessageLike.message_id, func.count(), func.sum(
+        case((MessageLike.user_id == user.id, 1), else_=0)
+    )).where(MessageLike.message_id.in_(ids)).group_by(MessageLike.message_id))
+    metadata = {mid: {"like_count": count, "liked_by_me": bool(mine)} for mid, count, mine in likes.all()}
+    replies = await db.execute(select(MessageReply.message_id, Message).join(Message, Message.id == MessageReply.reply_to_id).where(MessageReply.message_id.in_(ids)))
+    for mid, target in replies.all():
+        metadata.setdefault(mid, {})["reply_to"] = message_preview(target)
+    return metadata
+
+
+def _insert(db: AsyncSession, model):
+    return (sqlite_insert if db.get_bind().dialect.name == "sqlite" else pg_insert)(model)
+
+
+async def set_message_like(db: AsyncSession, *, user: User, conversation_id: str, message_id: str, liked: bool) -> dict:
+    await require_open_conversation(db, user=user, conversation_id=conversation_id)
+    msg = await require_message(db, conversation_id, message_id)
+    if liked:
+        await db.execute(_insert(db, MessageLike).values(message_id=message_id, user_id=user.id).on_conflict_do_nothing(index_elements=["message_id", "user_id"]))
+    else:
+        await db.execute(delete(MessageLike).where(MessageLike.message_id == message_id, MessageLike.user_id == user.id))
+    await db.flush()
+    return (await message_metadata(db, user=user, messages=[msg])).get(message_id, {})
+
+
+async def set_message_pin(db: AsyncSession, *, user: User, conversation_id: str, message_id: str, pinned: bool) -> dict | None:
+    await require_open_conversation(db, user=user, conversation_id=conversation_id)
+    msg = await require_message(db, conversation_id, message_id)
+    if pinned:
+        await db.execute(_insert(db, ConversationPin).values(conversation_id=conversation_id, message_id=message_id, pinned_by_id=user.id).on_conflict_do_update(index_elements=["conversation_id"], set_={"message_id": message_id, "pinned_by_id": user.id}))
+    else:
+        await db.execute(delete(ConversationPin).where(ConversationPin.conversation_id == conversation_id, ConversationPin.message_id == message_id))
+    await db.flush()
+    result = await db.execute(select(Message).join(ConversationPin, ConversationPin.message_id == Message.id).where(ConversationPin.conversation_id == conversation_id, Message.conversation_id == conversation_id))
+    current = result.scalar_one_or_none()
+    return message_preview(current) if current else None
