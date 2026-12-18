@@ -67,6 +67,8 @@ def test_message_likes_replies_and_shared_pin(client):
     mid = sent.json()["id"]
     like = f"{endpoint}/messages/{mid}/like"
     pin = f"{endpoint}/messages/{mid}/pin"
+    assert client.get(f"{endpoint}/messages/{mid}", headers=_headers(stranger)).status_code == 403
+    assert client.get(f"{endpoint}/messages/{mid}", headers=_headers(landlord)).json()["body"] == "Is the room available?"
     assert client.put(like, headers=_headers(stranger), json={"liked": True}).status_code == 403
     assert client.put(pin, headers=_headers(stranger), json={"pinned": True}).status_code == 403
     for _ in range(2):
