@@ -56,6 +56,7 @@ class ConversationOut(BaseModel):
     unread_count: int = 0
     last_read_at: datetime | None = None
     peer_reads: dict[str, datetime | None] = Field(default_factory=dict)
+    participant_names: dict[str, str] = Field(default_factory=dict)
 
     model_config = {"from_attributes": True}
 
