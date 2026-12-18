@@ -145,12 +145,15 @@ async def conversation_views(
             ConversationParticipant.conversation_id,
             ConversationParticipant.user_id,
             ConversationParticipant.last_read_at,
-        ).where(ConversationParticipant.conversation_id.in_(conv_ids))
+            User.display_name,
+        ).join(User, User.id == ConversationParticipant.user_id).where(ConversationParticipant.conversation_id.in_(conv_ids))
     )
     participants: dict[str, list[str]] = {}
     last_read: dict[str, object] = {}
     peer_reads: dict[str, dict] = {}
-    for conv_id, participant_id, read_at in participant_rows.all():
+    participant_names: dict[str, dict] = {}
+    for conv_id, participant_id, read_at, display_name in participant_rows.all():
+        participant_names.setdefault(conv_id, {})[participant_id] = display_name
         participants.setdefault(conv_id, []).append(participant_id)
         if participant_id == user.id:
             last_read[conv_id] = read_at
@@ -192,6 +195,7 @@ async def conversation_views(
             "created_at": conv.created_at,
             "updated_at": activity.get(conv.id) or conv.created_at,
             "participant_ids": participants.get(conv.id, []),
+            "participant_names": participant_names.get(conv.id, {}),
             "unread_count": unread.get(conv.id, 0),
             "last_read_at": last_read.get(conv.id),
             "peer_reads": peer_reads.get(conv.id, {}),
