@@ -247,3 +247,13 @@ async def pin_message(conversation_id: str, message_id: str, body: PinInput,
                       db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
     pinned = await messaging_service.set_message_pin(db, user=user, conversation_id=conversation_id, message_id=message_id, pinned=body.pinned)
     return {"pinned_message": pinned}
+
+
+@router.get("/conversations/{conversation_id}/messages/{message_id}", response_model=MessageOut)
+async def get_message(conversation_id: str, message_id: str,
+                      db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+    if not await messaging_service._user_in_conversation(db, conversation_id, user.id):
+        raise ForbiddenError("Not a participant in this conversation")
+    msg = await messaging_service.require_message(db, conversation_id, message_id)
+    metadata = await messaging_service.message_metadata(db, user=user, messages=[msg])
+    return _message_out(msg, metadata.get(msg.id))
