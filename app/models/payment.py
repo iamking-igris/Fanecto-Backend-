@@ -30,6 +30,8 @@ class Payment(Base):
     roommate_connection_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     fanecto_fee: Mapped[int] = mapped_column(Integer, default=0)
     inspector_share: Mapped[int] = mapped_column(Integer, default=0)
+    rental_owner_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
+    rental_agent_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
     meta_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
