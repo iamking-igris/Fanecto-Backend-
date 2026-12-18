@@ -52,3 +52,46 @@ def test_rental_chat_read_receipt_and_private_media(client):
     blob = client.get(url.path + "?" + url.query)
     assert blob.status_code == 200
     assert blob.content == b"test audio bytes"
+
+
+def test_message_likes_replies_and_shared_pin(client):
+    landlord, landlord_id = _register(client, "landlord")
+    student, student_id = _register(client, "student")
+    stranger, _ = _register(client, "student")
+    prop = _create_property(client, landlord)
+    assert client.post(f"/api/v1/properties/{prop['id']}/publish", headers=_headers(landlord)).status_code == 200
+    thread = client.post("/api/v1/messages/conversations", headers=_headers(student), json={"property_id": prop["id"]}).json()["id"]
+    endpoint = f"/api/v1/messages/conversations/{thread}"
+    sent = client.post(endpoint, headers=_headers(student), json={"body": "Is the room available?"})
+    assert sent.status_code == 200, sent.text
+    mid = sent.json()["id"]
+    like = f"{endpoint}/messages/{mid}/like"
+    pin = f"{endpoint}/messages/{mid}/pin"
+    assert client.put(like, headers=_headers(stranger), json={"liked": True}).status_code == 403
+    assert client.put(pin, headers=_headers(stranger), json={"pinned": True}).status_code == 403
+    for _ in range(2):
+        result = client.put(like, headers=_headers(landlord), json={"liked": True})
+        assert result.status_code == 200, result.text
+        assert result.json() == {"liked_by_me": True, "like_count": 1}
+    visible = client.get(endpoint, headers=_headers(student)).json()[0]
+    assert visible["like_count"] == 1 and not visible["liked_by_me"]
+    assert client.put(like, headers=_headers(student), json={"liked": True}).json()["like_count"] == 2
+    assert client.put(like, headers=_headers(landlord), json={"liked": False}).json()["like_count"] == 1
+    response = client.post(endpoint, headers=_headers(landlord), json={"body": "Yes, it is.", "reply_to_id": mid})
+    assert response.status_code == 200, response.text
+    reply = response.json()
+    assert reply["reply_to"]["id"] == mid
+    assert reply["reply_to"]["body"] == "Is the room available?"
+    assert next(m for m in client.get(endpoint, headers=_headers(student)).json() if m["id"] == reply["id"])["reply_to"]["sender_id"] == student_id
+    assert client.put(pin, headers=_headers(landlord), json={"pinned": True}).json()["pinned_message"]["id"] == mid
+    row = next(r for r in client.get("/api/v1/messages/conversations", headers=_headers(student)).json() if r["id"] == thread)
+    assert row["pinned_message"]["id"] == mid
+    next_pin = f"{endpoint}/messages/{reply['id']}/pin"
+    assert client.put(next_pin, headers=_headers(student), json={"pinned": True}).json()["pinned_message"]["id"] == reply["id"]
+    # Unpinning an older message cannot clear a newer pin.
+    assert client.put(pin, headers=_headers(landlord), json={"pinned": False}).json()["pinned_message"]["id"] == reply["id"]
+    assert client.put(next_pin, headers=_headers(landlord), json={"pinned": False}).json()["pinned_message"] is None
+    other = client.post("/api/v1/messages/conversations", headers=_headers(stranger), json={"property_id": prop["id"]}).json()["id"]
+    other_endpoint = f"/api/v1/messages/conversations/{other}"
+    assert client.post(other_endpoint, headers=_headers(landlord), json={"body": "wrong chat", "reply_to_id": mid}).status_code == 404
+    assert client.put(f"{other_endpoint}/messages/{mid}/pin", headers=_headers(landlord), json={"pinned": True}).status_code == 404
