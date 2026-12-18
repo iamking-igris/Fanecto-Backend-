@@ -149,10 +149,13 @@ async def conversation_views(
     )
     participants: dict[str, list[str]] = {}
     last_read: dict[str, object] = {}
+    peer_reads: dict[str, dict] = {}
     for conv_id, participant_id, read_at in participant_rows.all():
         participants.setdefault(conv_id, []).append(participant_id)
         if participant_id == user.id:
             last_read[conv_id] = read_at
+        else:
+            peer_reads.setdefault(conv_id, {})[participant_id] = read_at
 
     # Join is restricted to the caller's participant row (unique per
     # conversation), so the count is not multiplied by other participants.
@@ -176,6 +179,8 @@ async def conversation_views(
         .group_by(Message.conversation_id)
     )
     unread = {conv_id: int(count) for conv_id, count in unread_rows.all()}
+    activity_rows = await db.execute(select(Message.conversation_id, func.max(Message.created_at)).where(Message.conversation_id.in_(conv_ids)).group_by(Message.conversation_id))
+    activity = dict(activity_rows.all())
     return [
         {
             "id": conv.id,
@@ -185,16 +190,18 @@ async def conversation_views(
             "roommate_listing_id": conv.roommate_listing_id,
             "restricted": conv.restricted,
             "created_at": conv.created_at,
+            "updated_at": activity.get(conv.id) or conv.created_at,
             "participant_ids": participants.get(conv.id, []),
             "unread_count": unread.get(conv.id, 0),
             "last_read_at": last_read.get(conv.id),
+            "peer_reads": peer_reads.get(conv.id, {}),
         }
         for conv in conversations
     ]
 
 
 async def mark_conversation_read(
-    db: AsyncSession, *, user: User, conversation_id: str
+    db: AsyncSession, *, user: User, conversation_id: str, through_message_id: str | None = None
 ) -> ConversationParticipant:
     conv = await db.get(Conversation, conversation_id)
     if conv is None:
@@ -210,10 +217,17 @@ async def mark_conversation_read(
         raise ForbiddenError("Not a participant in this conversation")
     # Same clock as message.created_at (server now()), so the unread comparison
     # stays consistent on SQLite and PostgreSQL.
+    stamp = func.now()
+    if through_message_id is not None:
+        message = await db.get(Message, through_message_id)
+        if message is None or message.conversation_id != conversation_id:
+            raise ValidationAppError("Message does not belong to this conversation")
+        stamp = message.created_at
     await db.execute(
         update(ConversationParticipant)
         .where(ConversationParticipant.id == participant.id)
-        .values(last_read_at=func.now())
+        .where(or_(ConversationParticipant.last_read_at.is_(None), ConversationParticipant.last_read_at < stamp))
+        .values(last_read_at=stamp)
     )
     await db.flush()
     await db.refresh(participant)
@@ -239,6 +253,7 @@ async def send_message(
     user: User,
     conversation_id: str,
     body: str,
+    kind: str = "text",
 ) -> Message:
     body = (body or "").strip()
     if not body:
@@ -269,11 +284,14 @@ async def send_message(
         if connection and (not connection.paid or connection.status == "declined" or not connection.chat_unlocked):
             raise ForbiddenError("Roommate chat is only available after paid and accepted connection")
 
+    if conv.restricted:
+        raise ForbiddenError("This conversation is restricted")
+
     msg = Message(
         conversation_id=conversation_id,
         sender_id=user.id,
         body=body,
-        kind="text",
+        kind=kind,
     )
     db.add(msg)
     await db.flush()
@@ -292,7 +310,7 @@ async def list_messages(
     result = await db.execute(
         select(Message)
         .where(Message.conversation_id == conversation_id)
-        .order_by(Message.created_at.asc())
+        .order_by(Message.created_at.desc(), Message.id.desc())
         .limit(limit)
     )
-    return list(result.scalars().all())
+    return list(reversed(result.scalars().all()))
