@@ -9,6 +9,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from app.core.exceptions import ConflictError, ForbiddenError, NotFoundError, ValidationAppError
+from app.integrations.storage.factory import stored_object_url
+from app.integrations.storage.purposes import InvalidObjectKey, parse_object_key
 from app.models.inspection import Inspection
 from app.models.messaging import Conversation, ConversationParticipant, Message, MessageLike, MessageReply, ConversationPin
 from app.models.property import Property
@@ -131,6 +133,18 @@ async def open_rental_conversation(
     return conv
 
 
+def _participant_avatar(user_id: str, key: str | None) -> str | None:
+    if not key:
+        return None
+    try:
+        parsed = parse_object_key(key)
+    except InvalidObjectKey:
+        return None
+    if parsed.owner_id != user_id or parsed.purpose != "avatar":
+        return None
+    return stored_object_url(parsed.key)
+
+
 async def conversation_views(
     db: AsyncSession, *, user: User, conversations: list[Conversation]
 ) -> list[dict]:
@@ -150,13 +164,27 @@ async def conversation_views(
             ConversationParticipant.user_id,
             ConversationParticipant.last_read_at,
             User.display_name,
+            User.role,
+            User.avatar_object_key,
+            User.created_at,
+            User.verification_status,
+            User.fanecto_verified,
         ).join(User, User.id == ConversationParticipant.user_id).where(ConversationParticipant.conversation_id.in_(conv_ids))
     )
     participants: dict[str, list[str]] = {}
     last_read: dict[str, object] = {}
     peer_reads: dict[str, dict] = {}
     participant_names: dict[str, dict] = {}
-    for conv_id, participant_id, read_at, display_name in participant_rows.all():
+    participant_profiles: dict[str, dict] = {}
+    for row in participant_rows:
+        conv_id, participant_id, read_at, display_name = row[:4]
+        participant_profiles.setdefault(conv_id, {})[participant_id] = {
+            "role": row.role,
+            "avatar_url": _participant_avatar(participant_id, row.avatar_object_key),
+            "created_at": row.created_at,
+            "identity_verified": row.verification_status == "verified",
+            "fanecto_verified": row.fanecto_verified,
+        }
         participant_names.setdefault(conv_id, {})[participant_id] = display_name
         participants.setdefault(conv_id, []).append(participant_id)
         if participant_id == user.id:
@@ -201,6 +229,7 @@ async def conversation_views(
             "created_at": conv.created_at,
             "updated_at": activity.get(conv.id) or conv.created_at,
             "participant_ids": participants.get(conv.id, []),
+            "participant_profiles": participant_profiles.get(conv.id, {}),
             "participant_names": participant_names.get(conv.id, {}),
             "unread_count": unread.get(conv.id, 0),
             "last_read_at": last_read.get(conv.id),

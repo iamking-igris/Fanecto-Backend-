@@ -56,6 +56,15 @@ class RentalConversationCreate(BaseModel):
     body: str | None = Field(default=None, max_length=5000)
 
 
+class ParticipantProfile(BaseModel):
+    """Only public identity fields, never the account or verification record."""
+    role: str
+    avatar_url: str | None
+    created_at: datetime
+    identity_verified: bool
+    fanecto_verified: bool
+
+
 class ConversationOut(BaseModel):
     id: str
     context: str
@@ -72,6 +81,7 @@ class ConversationOut(BaseModel):
     unread_count: int = 0
     last_read_at: datetime | None = None
     peer_reads: dict[str, datetime | None] = Field(default_factory=dict)
+    participant_profiles: dict[str, ParticipantProfile] = Field(default_factory=dict)
     participant_names: dict[str, str] = Field(default_factory=dict)
     pinned_message: MessagePreview | None = None
 
