@@ -26,6 +26,22 @@ class AttachmentInput(BaseModel):
 class MessageCreate(BaseModel):
     body: str = Field(default="", max_length=5000)
     attachments: list[AttachmentInput] = Field(default_factory=list, max_length=5)
+    reply_to_id: str | None = Field(default=None, max_length=36)
+
+
+class LikeInput(BaseModel):
+    liked: bool
+
+
+class PinInput(BaseModel):
+    pinned: bool
+
+
+class MessagePreview(BaseModel):
+    id: str
+    sender_id: str
+    body: str
+    kind: str
 
 
 class ReadInput(BaseModel):
@@ -57,6 +73,7 @@ class ConversationOut(BaseModel):
     last_read_at: datetime | None = None
     peer_reads: dict[str, datetime | None] = Field(default_factory=dict)
     participant_names: dict[str, str] = Field(default_factory=dict)
+    pinned_message: MessagePreview | None = None
 
     model_config = {"from_attributes": True}
 
@@ -75,16 +92,20 @@ class MessageOut(BaseModel):
     created_at: object
     attachments: list[dict] = Field(default_factory=list)
     quote_id: str | None = None
+    like_count: int = 0
+    liked_by_me: bool = False
+    reply_to: MessagePreview | None = None
 
     model_config = {"from_attributes": True}
 
 
-def _message_out(msg: Message) -> dict:
+def _message_out(msg: Message, metadata: dict | None = None) -> dict:
     payload = json.loads(msg.body) if msg.kind == "attachment" else {"body": msg.body, "attachments": []}
     return {
         "id": msg.id, "conversation_id": msg.conversation_id, "sender_id": msg.sender_id,
         "body": payload["body"], "kind": msg.kind, "created_at": msg.created_at,
         "attachments": payload["attachments"], "quote_id": msg.quote_id,
+        **(metadata or {}),
     }
 
 
@@ -149,7 +170,9 @@ async def conversation_messages(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    return [_message_out(msg) for msg in await messaging_service.list_messages(db, user=user, conversation_id=conversation_id)]
+    messages = await messaging_service.list_messages(db, user=user, conversation_id=conversation_id)
+    metadata = await messaging_service.message_metadata(db, user=user, messages=messages)
+    return [_message_out(msg, metadata.get(msg.id)) for msg in messages]
 
 
 @router.post("/conversations/{conversation_id}", response_model=MessageOut)
@@ -162,9 +185,11 @@ async def post_message(
     if not await messaging_service._user_in_conversation(db, conversation_id, user.id):
         raise ForbiddenError("Not a participant in this conversation")
     if not body.attachments:
-        return _message_out(await messaging_service.send_message(
-            db, user=user, conversation_id=conversation_id, body=body.body
-        ))
+        msg = await messaging_service.send_message(
+            db, user=user, conversation_id=conversation_id, body=body.body, reply_to_id=body.reply_to_id,
+        )
+        metadata = await messaging_service.message_metadata(db, user=user, messages=[msg])
+        return _message_out(msg, metadata.get(msg.id))
     attachments = []
     for item in body.attachments:
         parsed = _parse_key(item.object_key)
@@ -182,9 +207,10 @@ async def post_message(
     msg = await messaging_service.send_message(
         db, user=user, conversation_id=conversation_id,
         body=json.dumps({"body": body.body.strip(), "attachments": attachments}),
-        kind="attachment",
+        kind="attachment", reply_to_id=body.reply_to_id,
     )
-    return _message_out(msg)
+    metadata = await messaging_service.message_metadata(db, user=user, messages=[msg])
+    return _message_out(msg, metadata.get(msg.id))
 
 
 @router.get("/conversations/{conversation_id}/attachments/{message_id}/{index}")
@@ -207,3 +233,17 @@ async def attachment_url(
     if parsed.purpose != "chat_attachment" or parsed.owner_id != msg.sender_id:
         raise ForbiddenError("Invalid attachment")
     return await _access_payload(parsed)
+
+
+@router.put("/conversations/{conversation_id}/messages/{message_id}/like")
+async def like_message(conversation_id: str, message_id: str, body: LikeInput,
+                       db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+    result = await messaging_service.set_message_like(db, user=user, conversation_id=conversation_id, message_id=message_id, liked=body.liked)
+    return {"like_count": result.get("like_count", 0), "liked_by_me": result.get("liked_by_me", False)}
+
+
+@router.put("/conversations/{conversation_id}/messages/{message_id}/pin")
+async def pin_message(conversation_id: str, message_id: str, body: PinInput,
+                      db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+    pinned = await messaging_service.set_message_pin(db, user=user, conversation_id=conversation_id, message_id=message_id, pinned=body.pinned)
+    return {"pinned_message": pinned}
