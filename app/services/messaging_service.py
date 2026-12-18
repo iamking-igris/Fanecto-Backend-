@@ -1,12 +1,16 @@
 from __future__ import annotations
 
-from sqlalchemy import and_, func, or_, select, update
+import json
+
+from sqlalchemy import and_, case, delete, func, or_, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from app.core.exceptions import ConflictError, ForbiddenError, NotFoundError, ValidationAppError
 from app.models.inspection import Inspection
-from app.models.messaging import Conversation, ConversationParticipant, Message
+from app.models.messaging import Conversation, ConversationParticipant, Message, MessageLike, MessageReply, ConversationPin
 from app.models.property import Property
 from app.models.roommate import RoommateConnection
 from app.models.user import User
@@ -145,14 +149,20 @@ async def conversation_views(
             ConversationParticipant.conversation_id,
             ConversationParticipant.user_id,
             ConversationParticipant.last_read_at,
-        ).where(ConversationParticipant.conversation_id.in_(conv_ids))
+            User.display_name,
+        ).join(User, User.id == ConversationParticipant.user_id).where(ConversationParticipant.conversation_id.in_(conv_ids))
     )
     participants: dict[str, list[str]] = {}
     last_read: dict[str, object] = {}
-    for conv_id, participant_id, read_at in participant_rows.all():
+    peer_reads: dict[str, dict] = {}
+    participant_names: dict[str, dict] = {}
+    for conv_id, participant_id, read_at, display_name in participant_rows.all():
+        participant_names.setdefault(conv_id, {})[participant_id] = display_name
         participants.setdefault(conv_id, []).append(participant_id)
         if participant_id == user.id:
             last_read[conv_id] = read_at
+        else:
+            peer_reads.setdefault(conv_id, {})[participant_id] = read_at
 
     # Join is restricted to the caller's participant row (unique per
     # conversation), so the count is not multiplied by other participants.
@@ -176,6 +186,10 @@ async def conversation_views(
         .group_by(Message.conversation_id)
     )
     unread = {conv_id: int(count) for conv_id, count in unread_rows.all()}
+    activity_rows = await db.execute(select(Message.conversation_id, func.max(Message.created_at)).where(Message.conversation_id.in_(conv_ids)).group_by(Message.conversation_id))
+    activity = dict(activity_rows.all())
+    pins = await db.execute(select(ConversationPin.conversation_id, Message).join(Message, Message.id == ConversationPin.message_id).where(ConversationPin.conversation_id.in_(conv_ids), Message.conversation_id == ConversationPin.conversation_id))
+    pinned = {cid: message_preview(message) for cid, message in pins.all()}
     return [
         {
             "id": conv.id,
@@ -185,16 +199,20 @@ async def conversation_views(
             "roommate_listing_id": conv.roommate_listing_id,
             "restricted": conv.restricted,
             "created_at": conv.created_at,
+            "updated_at": activity.get(conv.id) or conv.created_at,
             "participant_ids": participants.get(conv.id, []),
+            "participant_names": participant_names.get(conv.id, {}),
             "unread_count": unread.get(conv.id, 0),
             "last_read_at": last_read.get(conv.id),
+            "peer_reads": peer_reads.get(conv.id, {}),
+            "pinned_message": pinned.get(conv.id),
         }
         for conv in conversations
     ]
 
 
 async def mark_conversation_read(
-    db: AsyncSession, *, user: User, conversation_id: str
+    db: AsyncSession, *, user: User, conversation_id: str, through_message_id: str | None = None
 ) -> ConversationParticipant:
     conv = await db.get(Conversation, conversation_id)
     if conv is None:
@@ -210,10 +228,17 @@ async def mark_conversation_read(
         raise ForbiddenError("Not a participant in this conversation")
     # Same clock as message.created_at (server now()), so the unread comparison
     # stays consistent on SQLite and PostgreSQL.
+    stamp = func.now()
+    if through_message_id is not None:
+        message = await db.get(Message, through_message_id)
+        if message is None or message.conversation_id != conversation_id:
+            raise ValidationAppError("Message does not belong to this conversation")
+        stamp = message.created_at
     await db.execute(
         update(ConversationParticipant)
         .where(ConversationParticipant.id == participant.id)
-        .values(last_read_at=func.now())
+        .where(or_(ConversationParticipant.last_read_at.is_(None), ConversationParticipant.last_read_at < stamp))
+        .values(last_read_at=stamp)
     )
     await db.flush()
     await db.refresh(participant)
@@ -233,16 +258,7 @@ async def list_conversations(db: AsyncSession, *, user: User) -> list[Conversati
     return list(result.scalars().all())
 
 
-async def send_message(
-    db: AsyncSession,
-    *,
-    user: User,
-    conversation_id: str,
-    body: str,
-) -> Message:
-    body = (body or "").strip()
-    if not body:
-        raise ValidationAppError("Message body is required")
+async def require_open_conversation(db: AsyncSession, *, user: User, conversation_id: str) -> Conversation:
     if not await _user_in_conversation(db, conversation_id, user.id):
         raise ForbiddenError("Not a participant in this conversation")
 
@@ -269,14 +285,30 @@ async def send_message(
         if connection and (not connection.paid or connection.status == "declined" or not connection.chat_unlocked):
             raise ForbiddenError("Roommate chat is only available after paid and accepted connection")
 
+    if conv.restricted:
+        raise ForbiddenError("This conversation is restricted")
+
+    return conv
+
+
+async def send_message(db: AsyncSession, *, user: User, conversation_id: str, body: str, kind: str = "text", reply_to_id: str | None = None) -> Message:
+    body = (body or "").strip()
+    if not body:
+        raise ValidationAppError("Message body is required")
+    await require_open_conversation(db, user=user, conversation_id=conversation_id)
+    if reply_to_id:
+        await require_message(db, conversation_id, reply_to_id)
     msg = Message(
         conversation_id=conversation_id,
         sender_id=user.id,
         body=body,
-        kind="text",
+        kind=kind,
     )
     db.add(msg)
     await db.flush()
+    if reply_to_id:
+        db.add(MessageReply(message_id=msg.id, reply_to_id=reply_to_id))
+        await db.flush()
     return msg
 
 
@@ -292,7 +324,64 @@ async def list_messages(
     result = await db.execute(
         select(Message)
         .where(Message.conversation_id == conversation_id)
-        .order_by(Message.created_at.asc())
+        .order_by(Message.created_at.desc(), Message.id.desc())
         .limit(limit)
     )
-    return list(result.scalars().all())
+    return list(reversed(result.scalars().all()))
+
+
+def message_preview(message: Message) -> dict:
+    body = message.body
+    if message.kind == "attachment":
+        payload = json.loads(body)
+        body = payload.get("body") or ("Voice note" if any(a.get("mime_type", "").startswith("audio/") for a in payload.get("attachments", [])) else "Attachment")
+    return {"id": message.id, "sender_id": message.sender_id, "body": body[:200], "kind": message.kind}
+
+
+async def require_message(db: AsyncSession, conversation_id: str, message_id: str) -> Message:
+    msg = await db.get(Message, message_id)
+    if msg is None or msg.conversation_id != conversation_id or msg.kind not in {"text", "attachment"}:
+        raise NotFoundError("Message not found")
+    return msg
+
+
+async def message_metadata(db: AsyncSession, *, user: User, messages: list[Message]) -> dict:
+    if not messages:
+        return {}
+    ids = [m.id for m in messages]
+    likes = await db.execute(select(MessageLike.message_id, func.count(), func.sum(
+        case((MessageLike.user_id == user.id, 1), else_=0)
+    )).where(MessageLike.message_id.in_(ids)).group_by(MessageLike.message_id))
+    metadata = {mid: {"like_count": count, "liked_by_me": bool(mine)} for mid, count, mine in likes.all()}
+    replies = await db.execute(select(MessageReply.message_id, Message).join(Message, Message.id == MessageReply.reply_to_id).where(MessageReply.message_id.in_(ids)))
+    for mid, target in replies.all():
+        metadata.setdefault(mid, {})["reply_to"] = message_preview(target)
+    return metadata
+
+
+def _insert(db: AsyncSession, model):
+    return (sqlite_insert if db.get_bind().dialect.name == "sqlite" else pg_insert)(model)
+
+
+async def set_message_like(db: AsyncSession, *, user: User, conversation_id: str, message_id: str, liked: bool) -> dict:
+    await require_open_conversation(db, user=user, conversation_id=conversation_id)
+    msg = await require_message(db, conversation_id, message_id)
+    if liked:
+        await db.execute(_insert(db, MessageLike).values(message_id=message_id, user_id=user.id).on_conflict_do_nothing(index_elements=["message_id", "user_id"]))
+    else:
+        await db.execute(delete(MessageLike).where(MessageLike.message_id == message_id, MessageLike.user_id == user.id))
+    await db.flush()
+    return (await message_metadata(db, user=user, messages=[msg])).get(message_id, {})
+
+
+async def set_message_pin(db: AsyncSession, *, user: User, conversation_id: str, message_id: str, pinned: bool) -> dict | None:
+    await require_open_conversation(db, user=user, conversation_id=conversation_id)
+    msg = await require_message(db, conversation_id, message_id)
+    if pinned:
+        await db.execute(_insert(db, ConversationPin).values(conversation_id=conversation_id, message_id=message_id, pinned_by_id=user.id).on_conflict_do_update(index_elements=["conversation_id"], set_={"message_id": message_id, "pinned_by_id": user.id}))
+    else:
+        await db.execute(delete(ConversationPin).where(ConversationPin.conversation_id == conversation_id, ConversationPin.message_id == message_id))
+    await db.flush()
+    result = await db.execute(select(Message).join(ConversationPin, ConversationPin.message_id == Message.id).where(ConversationPin.conversation_id == conversation_id, Message.conversation_id == conversation_id))
+    current = result.scalar_one_or_none()
+    return message_preview(current) if current else None

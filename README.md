@@ -43,6 +43,18 @@ uvicorn app.main:app --reload --port 8000
 - Quote accept/decline only (no counter-offer)
 - Landlord/agent access authorization required
 
+## Message interactions
+
+Messages may reply to an existing text or attachment message in the same conversation via `reply_to_id` on the send endpoint. Participants can set or remove their own like with `PUT /messages/conversations/{conversation_id}/messages/{message_id}/like` and `{"liked": true|false}`. Pins use the same path ending in `/pin` with `{"pinned": true|false}`. Each conversation has one shared pin; only the current pin can be unpinned. Existing inspection and roommate chat gates apply. Reactions and replies are returned in message history and the pinned preview is returned in the conversation list.
+
+Before deploying this version against PostgreSQL, apply the new Alembic revision:
+
+```bash
+alembic upgrade head
+```
+
+Revision `7d9c5b31af02` adds three tables; no existing message rows are changed.
+
 ## Uploads and Cloudflare R2
 
 The browser asks for a slot, PUTs the bytes straight to storage, then confirms the object.

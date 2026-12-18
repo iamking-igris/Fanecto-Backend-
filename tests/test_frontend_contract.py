@@ -776,6 +776,8 @@ def test_profile_and_roommate_migration_keeps_existing_rows(tmp_path):
             "2026-01-01 00:00:00",
         ),
     )
+    conn.execute("INSERT INTO conversations (id, context, restricted, created_at) VALUES ('chat-existing', 'rental', 0, '2026-01-01 00:00:00')")
+    conn.execute("INSERT INTO messages (id, conversation_id, sender_id, body, kind, created_at) VALUES ('message-existing', 'chat-existing', 'user-existing', 'Original text', 'text', '2026-01-01 00:00:00')")
     conn.commit()
     conn.close()
 
@@ -830,6 +832,9 @@ def test_profile_and_roommate_migration_keeps_existing_rows(tmp_path):
         ).fetchone()
         assert listing == ("Old room", "active", 10_000, None, None, None)
         version = conn.execute("SELECT version_num FROM alembic_version").fetchone()
-        assert version == ("c3e8a1b74d09",)
+        assert version == ("7d9c5b31af02",)
+        assert conn.execute("SELECT body FROM messages WHERE id = 'message-existing'").fetchone() == ("Original text",)
+        for table in ("message_likes", "message_replies", "conversation_pins"):
+            assert conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone() == (0,)
     finally:
         conn.close()
