@@ -47,6 +47,9 @@ _VIDEO_MEDIA_TYPES = {
     ".mp4": "video/mp4",
     ".webm": "video/webm",
     ".mov": "video/quicktime",
+    ".weba": "audio/webm",
+    ".ogg": "audio/ogg",
+    ".m4a": "audio/mp4",
 }
 
 
