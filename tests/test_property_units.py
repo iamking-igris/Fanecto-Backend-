@@ -8,6 +8,9 @@ import uuid
 from pathlib import Path
 
 
+from rent_helpers import offer, decide
+
+
 def _headers(token: str) -> dict:
     return {"Authorization": f"Bearer {token}"}
 
@@ -73,13 +76,12 @@ def _rent_and_pay(client, landlord_token: str, student_token: str, student_id: s
             "property_id": property_id,
             "to_user_id": student_id,
             "annual_rent": 800_000,
-            "period_start": "2026-01-01",
-            "period_end": "2026-12-31",
-            "due_date": "2026-01-15",
+            **offer(client, student_token, property_id),
         },
         headers=_headers(landlord_token),
     )
     assert request.status_code == 200, request.text
+    assert decide(client, student_token, request.json()["id"]).status_code == 200
     paid = client.post(
         f"/api/v1/payments/rent-requests/{request.json()['id']}/pay",
         headers=_headers(student_token),
@@ -339,9 +341,7 @@ def test_multi_unit_payment_decrements_until_unlist(client):
             "property_id": pid,
             "to_user_id": extra_id,
             "annual_rent": 800_000,
-            "period_start": "2026-01-01",
-            "period_end": "2026-12-31",
-            "due_date": "2026-01-15",
+            "months": 12, "conversation_id": "none", "period_start": "2031-01-01", "due_date": "2031-01-01",
         },
         headers=_headers(landlord_token),
     )
@@ -384,9 +384,7 @@ def test_payment_rejected_when_no_units_remain(client):
             "property_id": pid,
             "to_user_id": student_id,
             "annual_rent": 800_000,
-            "period_start": "2026-01-01",
-            "period_end": "2026-12-31",
-            "due_date": "2026-01-15",
+            **offer(client, student_token, pid),
         },
         headers=_headers(landlord_token),
     )

@@ -3,6 +3,9 @@
 import uuid
 
 
+from rent_helpers import offer, decide
+
+
 def _headers(token: str) -> dict:
     return {"Authorization": f"Bearer {token}"}
 
@@ -199,13 +202,12 @@ def test_rental_chat_auth_and_listing_guards(client):
             "property_id": pid,
             "to_user_id": student_id,
             "annual_rent": 400_000,
-            "period_start": "2026-01-01",
-            "period_end": "2026-12-31",
-            "due_date": "2026-01-15",
+            **offer(client, student_token, pid),
         },
         headers=_headers(landlord_token),
     )
     assert request.status_code == 200, request.text
+    assert decide(client, student_token, request.json()["id"]).status_code == 200
     paid = client.post(
         f"/api/v1/payments/rent-requests/{request.json()['id']}/pay",
         headers=_headers(student_token),

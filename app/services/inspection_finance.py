@@ -63,5 +63,5 @@ def calculate_inspection_fees(
 
 
 def rental_platform_fee(gross_rent: int) -> int:
-    settings = get_settings()
-    return int_naira(gross_rent * settings.rental_fee_rate)
+    # 5% rounded half-up to whole NGN, matching the request preview.
+    return max(0, (gross_rent + 10) // 20)

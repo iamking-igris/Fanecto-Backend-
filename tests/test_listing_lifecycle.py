@@ -16,6 +16,9 @@ from app.models.user import User
 from app.services.property_status import mark_property_rented
 
 
+from rent_helpers import offer, decide
+
+
 def _headers(token: str) -> dict:
     return {"Authorization": f"Bearer {token}"}
 
@@ -71,16 +74,14 @@ def _ids(resp) -> set[str]:
     return {item["id"] for item in resp.json()}
 
 
-def _rent_request(client, landlord_token: str, property_id: str, student_id: str) -> dict:
+def _rent_request(client, landlord_token: str, property_id: str, student_id: str, student_token: str) -> dict:
     resp = client.post(
         "/api/v1/payments/rent-requests",
         json={
             "property_id": property_id,
             "to_user_id": student_id,
             "annual_rent": 800_000,
-            "period_start": "2026-01-01",
-            "period_end": "2026-12-31",
-            "due_date": "2026-01-15",
+            **offer(client, student_token, property_id),
         },
         headers=_headers(landlord_token),
     )
@@ -237,7 +238,8 @@ def test_soft_delete_hides_listing_and_blocks_active_rental(client):
     assert resp.status_code == 403
 
     _publish(client, owner_token, pid)
-    request = _rent_request(client, owner_token, pid, student_id)
+    request = _rent_request(client, owner_token, pid, student_id, student_token)
+    assert decide(client, student_token, request["id"]).status_code == 200
     paid = client.post(
         f"/api/v1/payments/rent-requests/{request['id']}/pay",
         headers=_headers(student_token),
@@ -350,7 +352,8 @@ def test_public_visibility_by_status(client):
     ).status_code == 200
 
     student_token, student_id = _register(client, "student")
-    request = _rent_request(client, token, rented["id"], student_id)
+    request = _rent_request(client, token, rented["id"], student_id, student_token)
+    assert decide(client, student_token, request["id"]).status_code == 200
     paid = client.post(
         f"/api/v1/payments/rent-requests/{request['id']}/pay",
         headers=_headers(student_token),
@@ -549,9 +552,7 @@ def test_rent_requires_a_published_listing(client):
                 "property_id": prop["id"],
                 "to_user_id": student_id,
                 "annual_rent": 800_000,
-                "period_start": "2026-01-01",
-                "period_end": "2026-12-31",
-                "due_date": "2026-01-15",
+                "months": 12, "conversation_id": "none", "period_start": "2031-01-01", "due_date": "2031-01-01",
             },
             headers=_headers(landlord_token),
         )
@@ -568,7 +569,7 @@ def test_rent_requires_a_published_listing(client):
     # taken down, and cannot be paid if it is still a draft.
     live = _create(client, landlord_token, title="Must stay published to pay")
     _publish(client, landlord_token, live["id"])
-    request = _rent_request(client, landlord_token, live["id"], student_id)
+    request = _rent_request(client, landlord_token, live["id"], student_id, student_token)
     assert client.post(
         f"/api/v1/properties/{live['id']}/unpublish",
         headers=_headers(landlord_token),
@@ -611,8 +612,9 @@ def test_rent_payment_marks_property_rented_once(client):
     area = prop["area"]
     _publish(client, landlord_token, pid)
 
-    first = _rent_request(client, landlord_token, pid, student_id)
-    second = _rent_request(client, landlord_token, pid, other_id)
+    first = _rent_request(client, landlord_token, pid, student_id, student_token)
+    second = _rent_request(client, landlord_token, pid, other_id, other_token)
+    assert decide(client, student_token, first["id"]).status_code == 200
     paid = client.post(
         f"/api/v1/payments/rent-requests/{first['id']}/pay",
         headers=_headers(student_token),

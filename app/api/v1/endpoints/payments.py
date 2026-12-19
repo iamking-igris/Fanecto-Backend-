@@ -1,53 +1,137 @@
-from datetime import datetime
+from datetime import date, datetime
+from typing import Literal
 
-from fastapi import APIRouter, Depends
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, Depends, Request, Response
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user, require_roles
 from app.database.session import get_db
+from app.integrations.payments import rental_checkout
 from app.models.payment import Payment
-from app.models.platform import RentPaymentRequest
+from app.models.platform import RentPaymentRequest as Rent
 from app.models.user import User
-from app.services import rent_service
+from app.services import rent_service as rentals
 
 router = APIRouter(prefix="/payments", tags=["payments"])
 
 
 class RentRequestCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     property_id: str
+    conversation_id: str
     to_user_id: str
-    annual_rent: int = Field(gt=0)
-    period_start: str
-    period_end: str
-    due_date: str
-    notes: str | None = None
+    annual_rent: int = Field(gt=0, le=1_000_000_000, strict=True)
+    deposit: int = Field(default=0, ge=0, le=1_000_000_000, strict=True)
+    months: Literal[3, 6, 12]
+    period_start: date = Field(le=date(9997, 12, 31))
+    due_date: date
+    notes: str | None = Field(default=None, max_length=2500)
+    renewal_of: str | None = None
+
+
+class Decision(BaseModel):
+    action: Literal["accept", "decline", "withdraw"]
 
 
 class RentRequestOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
     id: str
     property_id: str
     from_user_id: str
     to_user_id: str
+    conversation_id: str | None
+    property_title: str | None
+    provider_name: str | None
+    tenant_name: str | None
     annual_rent: int
-    fanecto_fee: int
+    months: int | None
+    deposit: int
     total_payable: int
     status: str
     period_start: str
     period_end: str
     due_date: str
-    # Existing rent_payment_requests columns exposed additively (no schema
-    # change) so the payments UI can render notes, timing and payment link.
-    notes: str | None = None
-    payment_id: str | None = None
+    notes: str | None
+    payment_id: str | None
     created_at: datetime
-    paid_at: datetime | None = None
+    paid_at: datetime | None
+    accepted_at: datetime | None
+    reserved_until: datetime | None
+    renewal_of: str | None
+    checkout_mode: str = "disabled"
+    checkout_reference: str | None = None
+    test: bool = False
+    fanecto_fee: int | None = None
+    net_rent: int | None = None
 
-    model_config = {"from_attributes": True}
+
+def view(req, user, provider=None, payment_status=None):
+    data = RentRequestOut.model_validate(req)
+    data.fanecto_fee = None  # ORM fields must not leak into the tenant response.
+    if user.id != req.to_user_id and not req.payment_id:
+        data.checkout_reference = None
+    data.checkout_mode = rental_checkout.mode()
+    data.test = provider in ("mock", "paystack_test")
+    if user.id == req.from_user_id:
+        data.fanecto_fee = req.fanecto_fee
+        data.net_rent = req.annual_rent - req.fanecto_fee if req.months else req.annual_rent
+    if req.status in rentals.OPEN and req.due_date < rentals.today().isoformat():
+        data.status = "expired"
+    if req.status == "paid" and payment_status and payment_status not in ("captured", "settlement_pending", "settled"):
+        data.status = payment_status
+    return data
+
+
+@router.post("/rent-requests", response_model=RentRequestOut, response_model_exclude_none=True)
+async def create_rent_request(body: RentRequestCreate, db: AsyncSession = Depends(get_db),
+                              user: User = Depends(require_roles("landlord", "agent"))):
+    return view(await rentals.create_rent_request(db, user=user, body=body), user)
+
+
+@router.get("/rent-requests", response_model=list[RentRequestOut], response_model_exclude_none=True)
+async def my_rent_requests(response: Response, db: AsyncSession = Depends(get_db),
+                           user: User = Depends(get_current_user)):
+    response.headers["Cache-Control"] = "private, no-store"
+    rows = await db.execute(select(Rent, Payment.provider, Payment.status, rentals.unrefunded())
+        .outerjoin(Payment, Payment.id == Rent.payment_id)
+        .where((Rent.to_user_id == user.id) | (Rent.from_user_id == user.id))
+        .order_by(Rent.created_at.desc()))
+    return [view(req, user, provider, status if clear else "refunded")
+            for req, provider, status, clear in rows]
+
+
+@router.post("/rent-requests/{request_id}/respond", response_model=RentRequestOut, response_model_exclude_none=True)
+async def respond(request_id: str, body: Decision, db: AsyncSession = Depends(get_db),
+                  user: User = Depends(get_current_user)):
+    return view(await rentals.respond(db, user, request_id, body.action), user)
+
+
+@router.post("/rent-requests/{request_id}/pay")
+async def pay_rent(request_id: str, db: AsyncSession = Depends(get_db),
+                   user: User = Depends(require_roles("student", "seeker"))):
+    return await rentals.pay_rent_request(db, user=user, request_id=request_id)
+
+
+@router.post("/rent-checkout/{reference}/verify")
+async def verify_rent(reference: str, db: AsyncSession = Depends(get_db),
+                      user: User = Depends(require_roles("student", "seeker"))):
+    return await rentals.confirm(db, reference, user)
+
+
+@router.post("/rent-webhook")
+async def rent_webhook(request: Request, db: AsyncSession = Depends(get_db)):
+    rental_checkout.authenticate(await request.body(), request.headers)
+    event = await request.json()
+    reference = (event.get("data") or {}).get("reference")
+    if event.get("event") == "charge.success" and isinstance(reference, str) and reference.startswith("rent-"):
+        return await rentals.confirm(db, reference)
+    return {"ok": True}
 
 
 class PaymentOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
     id: str
     kind: str
     amount: int
@@ -55,56 +139,24 @@ class PaymentOut(BaseModel):
     provider: str | None
     inspection_id: str | None
     property_id: str | None
-    fanecto_fee: int
-    # Existing payments columns exposed additively (no schema change) so the
-    # history UI can attribute, reference and split each row honestly.
-    payer_id: str = ""
-    provider_reference: str | None = None
-    inspector_share: int = 0
-    roommate_connection_id: str | None = None
+    fanecto_fee: int | None = None
+    payer_id: str
+    provider_reference: str | None
+    inspector_share: int
+    roommate_connection_id: str | None
     created_at: datetime
 
-    model_config = {"from_attributes": True}
 
-
-@router.post("/rent-requests", response_model=RentRequestOut)
-async def create_rent_request(
-    body: RentRequestCreate,
-    db: AsyncSession = Depends(get_db),
-    user: User = Depends(require_roles("landlord", "agent")),
-):
-    return await rent_service.create_rent_request(db, user=user, **body.model_dump())
-
-
-@router.get("/rent-requests", response_model=list[RentRequestOut])
-async def my_rent_requests(
-    db: AsyncSession = Depends(get_db),
-    user: User = Depends(get_current_user),
-):
-    return await rent_service.list_rent_requests_for_user(db, user=user)
-
-
-@router.post("/rent-requests/{request_id}/pay")
-async def pay_rent(
-    request_id: str,
-    db: AsyncSession = Depends(get_db),
-    user: User = Depends(require_roles("student", "seeker")),
-):
-    payment = await rent_service.pay_rent_request(db, user=user, request_id=request_id)
-    return {
-        "payment_id": payment.id,
-        "status": payment.status,
-        "amount": payment.amount,
-        "provider": payment.provider,
-    }
-
-
-@router.get("/history", response_model=list[PaymentOut])
-async def payment_history(
-    db: AsyncSession = Depends(get_db),
-    user: User = Depends(get_current_user),
-):
-    result = await db.execute(
-        select(Payment).where(Payment.payer_id == user.id).order_by(Payment.created_at.desc()).limit(100)
-    )
-    return list(result.scalars().all())
+@router.get("/history", response_model=list[PaymentOut], response_model_exclude_none=True)
+async def payment_history(response: Response, db: AsyncSession = Depends(get_db),
+                          user: User = Depends(get_current_user)):
+    response.headers["Cache-Control"] = "private, no-store"
+    rows = await db.scalars(select(Payment).where(Payment.payer_id == user.id)
+                            .order_by(Payment.created_at.desc()).limit(100))
+    history = []
+    for payment in rows:
+        row = PaymentOut.model_validate(payment)
+        if payment.kind == "rental":
+            row.fanecto_fee = None
+        history.append(row)
+    return history

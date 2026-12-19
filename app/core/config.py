@@ -39,6 +39,7 @@ class Settings(BaseSettings):
     r2_public_base_url: str = ""
     r2_endpoint_url: str = ""
 
+    rent_checkout: Literal["auto", "disabled", "mock", "paystack_test", "paystack_live"] = "auto"
     payment_provider: str = ""
     payment_secret_key: str = ""
     payment_public_key: str = ""
@@ -48,7 +49,7 @@ class Settings(BaseSettings):
     email_api_key: str = ""
     email_from: str = "noreply@fanecto.ng"
 
-    rental_fee_rate: float = 0.05
+    rental_fee_rate: float = Field(default=0.05, ge=0.05, le=0.05)
     inspection_platform_rate: float = 0.20
     roommate_connection_fee_ngn: int = 3000
     transport_split_policy: Literal["include_in_split", "pass_through_inspector"] = "include_in_split"
