@@ -314,6 +314,8 @@ async def upload_local_file(
         raise ValidationAppError("File too large")
 
     content_type = normalize_content_type(request.headers.get("content-type"))
+    if parsed.purpose == "chat_attachment" and (r2_configured(get_settings()) or object_path(key).exists()):
+        raise ForbiddenError("Use a new chat upload slot")
     save_local_upload(key, body, content_type or "application/octet-stream")
 
     settings = get_settings()

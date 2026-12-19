@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from fastapi import Depends, Header
+from fastapi import Depends, Header, Request
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -11,6 +11,7 @@ from app.models.user import User
 
 
 async def get_current_user(
+    request: Request = None,
     authorization: str | None = Header(default=None),
     db: AsyncSession = Depends(get_db),
 ) -> User:
@@ -32,6 +33,11 @@ async def get_current_user(
         raise UnauthorizedError("User not found")
     if user.account_status == "suspended":
         raise ForbiddenError("Account suspended")
+    if user.role == "landlord" and request and request.method not in ("GET", "HEAD", "OPTIONS"):
+        route = request.scope["route"].path
+        if not route.endswith(("/support/tickets", "/password/change", "/read", "/appeal")):
+            from app.services.rental_safety import ensure_active
+            await ensure_active(db, user.id)
     return user
 
 
