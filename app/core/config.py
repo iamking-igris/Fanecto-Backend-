@@ -51,7 +51,7 @@ class Settings(BaseSettings):
     email_from: str = "noreply@fanecto.ng"
 
     rental_fee_rate: float = Field(default=0.05, ge=0.05, le=0.05)
-    inspection_platform_rate: float = 0.20
+    inspection_platform_rate: float = Field(default=0.20, ge=0.20, le=0.20)
     roommate_connection_fee_ngn: int = 3000
     transport_split_policy: Literal["include_in_split", "pass_through_inspector"] = "include_in_split"
 

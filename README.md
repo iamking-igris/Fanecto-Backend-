@@ -36,8 +36,8 @@ uvicorn app.main:app --reload --port 8000
 
 ## Product rules (server-side)
 
-- Rent platform fee **5% of agreed rent, deducted from the provider, never added to the tenant bill**
-- Inspection **20% / 80%** (transport policy configurable)
+- Rent platform fee **5% of agreed rent, added to the tenant bill, excluding refundable deposits**
+- Inspection **20% added to the student bill**. The inspector keeps all quoted items. Transport is included in the fee basis by default; pass-through transport is exempt.
 - Roommate connection **₦3,000**
 - Rental chat is available on a published listing without an inspection. Inspection chat still unlocks only after payment. Roommate chat still unlocks only after a paid, accepted connection.
 - Quote accept/decline only (no counter-offer)
@@ -114,7 +114,7 @@ Deploy the backend first. Run `alembic upgrade head` (revision `ce8a14b763f9`) o
 
 - POST `/api/v1/payments/rent-requests` from the owner or assigned agent in a rental chat: `conversation_id`, `property_id`, `to_user_id`, `annual_rent` (legacy name, now rent for the **entire** term, whole NGN), `months` (3/6/12), `deposit`, `period_start`, `due_date` and `notes` (include deposit return terms). Dates use YYYY-MM-DD, Africa/Lagos. Expiry is exclusive, calculated in calendar months. A renewal includes `renewal_of` and starts at the previous expiry; it does not take a second unit.
 - POST `/api/v1/payments/rent-requests/{id}/respond` with `action` accept/decline (tenant) or withdraw (issuer). Accepting records consent and reserves one unit for 15 minutes. Terms do not change in place. Replacements require a fresh acceptance. POST `/api/v1/payments/rent-requests/{id}/pay` while reserved. The server computes all charges, with the fee rounded half up to whole NGN; deposits are not rent or income.
-- GET `/api/v1/payments/rent-requests` for participant-specific terms, receipts and schedules. Only the sender gets the fee and net amounts. Test payments affect inventory in the test database but not live job totals.
+- GET `/api/v1/payments/rent-requests` for participant-specific terms, receipts and schedules. Both parties see student-paid fees; only the sender sees net earnings. Existing requests and inspection quotes retain their original totals. Test payments affect inventory in the test database but not live job totals.
 - Schedule `python -m app.services.rent_reminders` daily for in-app reminders to both parties at 60, 30 and 7 days. Loading notifications also catches up the nearest threshold; duplicate runs are safe.
 
 ### Rent checkout configuration (server only)
