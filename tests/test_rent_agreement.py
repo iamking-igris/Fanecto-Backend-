@@ -44,21 +44,21 @@ def test_private_fee_acceptance_and_renewal(client, monkeypatch):
     assert send(client, owner, dict(data, months=13)).status_code == 422
     sent = send(client, owner, data).json()
     rid = sent["id"]
-    assert sent["fanecto_fee"] == 12500 and sent["net_rent"] == 237500
-    assert sent["total_payable"] == 270000
+    assert sent["fanecto_fee"] == 12500 and sent["net_rent"] == 250000
+    assert sent["total_payable"] == 282500
     assert requests(client, other) == []
-    for key in ["net_rent", "fanecto_fee"]:
-        assert key not in requests(client, tenant)[0]
+    assert requests(client, tenant)[0]["fanecto_fee"] == 12500
+    assert "net_rent" not in requests(client, tenant)[0]
     assert pay(client, tenant, rid).status_code == 409
     assert decide(client, other, rid).status_code == 403
     assert decide(client, owner, rid).status_code == 403
     assert decide(client, tenant, rid).json()["accepted_at"]
     assert decide(client, owner, rid, "withdraw").status_code == 409
     assert send(client, owner, data).status_code == 409
-    assert pay(client, tenant, rid).json()["amount"] == 270000
+    assert pay(client, tenant, rid).json()["amount"] == 282500
     assert pay(client, tenant, rid).status_code == 409
     history = client.get("/api/v1/payments/history", headers=_headers(tenant)).json()
-    assert len(history) == 1 and "fanecto_fee" not in history[0]
+    assert len(history) == 1 and history[0]["fanecto_fee"] == 12500
     receipt = requests(client, tenant)[0]
     assert receipt["payment_id"] == history[0]["id"] and receipt["test"]
     assert receipt["notes"] == data["notes"]
@@ -107,7 +107,7 @@ def test_hosted_verification_webhook_and_replay(client, monkeypatch):
 
     async def provider(path, payload=None):
         if path == "initialize":
-            assert payload["amount"] == 27000000
+            assert payload["amount"] == 28250000
             response["reference"] = payload["reference"]
             return {"authorization_url": "https://checkout.paystack.com/test", "reference": response["reference"]}
         return response
@@ -120,7 +120,7 @@ def test_hosted_verification_webhook_and_replay(client, monkeypatch):
     assert client.post(verify, headers=_headers(tenant)).status_code == 409
     assert client.post(verify, headers=_headers(owner)).status_code == 403
     assert requests(client, tenant)[0]["status"] == "awaiting_payment"
-    response["amount"] = 27000000
+    response["amount"] = 28250000
     body = json.dumps({"event": "charge.success", "data": {"reference": ref}}).encode()
     url = "/api/v1/payments/rent-webhook"
     assert client.post(url, content=body).status_code == 403
@@ -174,3 +174,15 @@ def test_modern_signature_requires_current_timestamp(client, monkeypatch):
         sig = hmac.new(b"whsec_example", t.encode()+b"."+body, hashlib.sha512).hexdigest()
         headers = {"Paystack-Signature": f"t={t},v1=whk_fixture:{sig}"}
         assert client.post(url, content=body, headers=headers).status_code == expected
+
+
+def test_existing_provider_funded_request_keeps_original_total(client):
+    owner, student, data = setup(client)
+    rid = send(client, owner, data).json()["id"]
+    with sqlite3.connect("test_fanecto.db") as db:
+        db.execute("UPDATE rent_payment_requests SET total_payable=270000 WHERE id=?", (rid,))
+    assert requests(client, owner)[0]["net_rent"] == 237500
+    assert "fanecto_fee" not in requests(client, student)[0]
+    assert decide(client, student, rid).status_code == 200
+    assert pay(client, student, rid).json()["amount"] == 270000
+    assert "fanecto_fee" not in client.get("/api/v1/payments/history", headers=_headers(student)).json()[0]

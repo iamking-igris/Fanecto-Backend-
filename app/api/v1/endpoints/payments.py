@@ -69,14 +69,16 @@ class RentRequestOut(BaseModel):
 
 def view(req, user, provider=None, payment_status=None):
     data = RentRequestOut.model_validate(req)
-    data.fanecto_fee = None  # ORM fields must not leak into the tenant response.
+    # Frozen totals distinguish earlier provider-funded agreements without repricing them.
+    added = req.total_payable - req.annual_rent - req.deposit
+    data.fanecto_fee = req.fanecto_fee if added == req.fanecto_fee else None
     if user.id != req.to_user_id and not req.payment_id:
         data.checkout_reference = None
     data.checkout_mode = rental_checkout.mode()
     data.test = provider in ("mock", "paystack_test")
     if user.id == req.from_user_id:
         data.fanecto_fee = req.fanecto_fee
-        data.net_rent = req.annual_rent - req.fanecto_fee if req.months else req.annual_rent
+        data.net_rent = req.annual_rent - req.fanecto_fee if req.months and added == 0 else req.annual_rent
     if req.status in rentals.OPEN and req.due_date < rentals.today().isoformat():
         data.status = "expired"
     if req.status == "paid" and payment_status and payment_status not in ("captured", "settlement_pending", "settled"):
@@ -153,10 +155,14 @@ async def payment_history(response: Response, db: AsyncSession = Depends(get_db)
     response.headers["Cache-Control"] = "private, no-store"
     rows = await db.scalars(select(Payment).where(Payment.payer_id == user.id)
                             .order_by(Payment.created_at.desc()).limit(100))
+    billed = set(await db.scalars(select(Rent.payment_id).where(
+        Rent.to_user_id == user.id, Rent.payment_id.is_not(None),
+        Rent.total_payable == Rent.annual_rent + Rent.deposit + Rent.fanecto_fee,
+    )))
     history = []
     for payment in rows:
         row = PaymentOut.model_validate(payment)
-        if payment.kind == "rental":
+        if payment.kind == "rental" and payment.id not in billed:
             row.fanecto_fee = None
         history.append(row)
     return history

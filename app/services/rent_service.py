@@ -106,10 +106,11 @@ async def valid_payment(db, req):
 async def create_rent_request(db: AsyncSession, *, user: User, body):
     # annual_rent is the legacy wire name for rent for the whole agreed term.
     amount = body.annual_rent
+    fee = rental_platform_fee(amount)
     req = Rent(
         id=str(uuid.uuid4()), property_id=body.property_id, from_user_id=user.id,
         to_user_id=body.to_user_id, annual_rent=amount, deposit=body.deposit,
-        total_payable=amount + body.deposit, fanecto_fee=rental_platform_fee(amount),
+        total_payable=amount + body.deposit + fee, fanecto_fee=fee,
         conversation_id=body.conversation_id, renewal_of=body.renewal_of,
         period_start=body.period_start.isoformat(), months=body.months,
         period_end=(body.period_start + relativedelta(months=body.months)).isoformat(),
