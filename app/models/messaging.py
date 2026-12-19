@@ -68,3 +68,20 @@ class ConversationPin(Base):
     conversation_id: Mapped[str] = mapped_column(ForeignKey("conversations.id", ondelete="CASCADE"), primary_key=True)
     message_id: Mapped[str] = mapped_column(ForeignKey("messages.id", ondelete="CASCADE"), nullable=False)
     pinned_by_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+
+
+class RentalIncident(Base):
+    __tablename__ = "rental_incidents"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
+    thread: Mapped[str | None] = mapped_column(String(36))
+    fingerprint: Mapped[str | None] = mapped_column(String(64), unique=True)
+    source: Mapped[str] = mapped_column(String(24))
+    reason: Mapped[str] = mapped_column(String(300))
+    evidence: Mapped[str] = mapped_column(String(240))
+    state: Mapped[str] = mapped_column(String(20))
+    created: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    decided: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    appeal: Mapped[str | None] = mapped_column(String(500))
+    resolution: Mapped[str | None] = mapped_column(String(300))

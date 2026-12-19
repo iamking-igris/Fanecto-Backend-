@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 
+
 from sqlalchemy import and_, case, delete, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -16,6 +17,7 @@ from app.models.messaging import Conversation, ConversationParticipant, Message,
 from app.models.property import Property
 from app.models.roommate import RoommateConnection
 from app.models.user import User
+from app.services.rental_safety import screen
 from app.services.property_status import STATUS_DELETED, STATUS_PUBLISHED
 
 
@@ -121,6 +123,8 @@ async def open_rental_conversation(
     db.add(ConversationParticipant(conversation_id=conv.id, user_id=prop.owner_user_id))
     greeting = (body or "").strip()
     if greeting:
+        await db.flush()
+        await screen(db, user, conv, greeting)
         db.add(
             Message(
                 conversation_id=conv.id,
@@ -324,9 +328,15 @@ async def send_message(db: AsyncSession, *, user: User, conversation_id: str, bo
     body = (body or "").strip()
     if not body:
         raise ValidationAppError("Message body is required")
-    await require_open_conversation(db, user=user, conversation_id=conversation_id)
+    conv = await require_open_conversation(db, user=user, conversation_id=conversation_id)
     if reply_to_id:
         await require_message(db, conversation_id, reply_to_id)
+    if kind == "attachment":
+        payload = json.loads(body)
+        await screen(db, user, conv, payload["body"], payload["attachments"])
+        body = json.dumps(payload)
+    else:
+        await screen(db, user, conv, body)
     msg = Message(
         conversation_id=conversation_id,
         sender_id=user.id,

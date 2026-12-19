@@ -4,7 +4,8 @@ from urllib.parse import urlparse
 from test_properties_api import _register, _headers, _create_property
 
 
-def test_rental_chat_read_receipt_and_private_media(client):
+def test_rental_chat_read_receipt_and_private_media(client, monkeypatch):
+    monkeypatch.setattr("app.services.rental_media.extract", lambda *_: "Is the room available?")
     landlord, landlord_id = _register(client, "landlord")
     student, student_id = _register(client, "student")
     stranger, _ = _register(client, "student")

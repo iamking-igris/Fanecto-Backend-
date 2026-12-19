@@ -58,6 +58,9 @@ async def check_listing(db, req, *, reserve=False):
         role=provider.role, owner_id=prop.owner_user_id, agent_id=prop.agent_user_id, user_id=provider.id
     ):
         raise ForbiddenError("The sender cannot manage this listing")
+    if provider.role == "landlord":
+        from app.services.rental_safety import ensure_active
+        await ensure_active(db, provider.id)
     if req.renewal_of:
         previous = await db.get(Rent, req.renewal_of)
         if not previous or not previous.months or previous.status != "paid" or (
@@ -126,6 +129,9 @@ async def create_rent_request(db: AsyncSession, *, user: User, body):
             or not thread or thread.context != "rental" or thread.property_id != prop.id
             or thread.restricted or participants != {tenant.id, user.id}):
         raise ForbiddenError("Select this property's rental chat with the tenant")
+    if req.notes:
+        from app.services.rental_safety import screen
+        await screen(db, user, thread, req.notes, source="terms")
     # The listing lock serializes offers and reservations for a given property.
     outstanding = await db.scalar(select(Rent.id).where(
         Rent.property_id == prop.id, Rent.to_user_id == tenant.id,
