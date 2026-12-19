@@ -40,7 +40,7 @@ def _work(person):
         ).exists(),
     ]
     if get_settings().environment == "production":
-        paid.append(Payment.provider.not_in(["mock", "none", ""]))
+        paid.append(Payment.provider.not_in(["mock", "paystack_test", "none", ""]))
     if person.role == "inspector":
         return (
             select(Inspection.id, Inspection.completed_at, Inspection.seeker_id, Payment.provider)
@@ -68,7 +68,7 @@ async def profile(user_id: str, response: Response, db: AsyncSession = Depends(g
     person = await _provider(db, user_id)
     jobs = {}
     for key, date, payer, provider in await db.execute(_work(person)):
-        jobs.setdefault(key, (date, payer, provider in (None, "", "mock", "none")))
+        jobs.setdefault(key, (date, payer, provider in (None, "", "mock", "paystack_test", "none")))
     reviews = []
     reviewed = set()
     rows = await db.scalars(select(Review).where(

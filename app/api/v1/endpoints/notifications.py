@@ -8,6 +8,7 @@ from app.core.exceptions import NotFoundError
 from app.database.session import get_db
 from app.models.platform import Notification
 from app.models.user import User
+from app.services.rent_service import reminders
 
 router = APIRouter(prefix="/notifications", tags=["notifications"])
 
@@ -29,6 +30,7 @@ async def list_notifications(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
+    await reminders(db, user.id)
     result = await db.execute(
         select(Notification)
         .where(Notification.user_id == user.id)

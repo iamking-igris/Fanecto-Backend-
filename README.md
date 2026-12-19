@@ -32,11 +32,11 @@ uvicorn app.main:app --reload --port 8000
 | Notifications / support | Ready |
 | Admin (users, verify, activate inspector) | Ready |
 | Uploads | Local disk, or Cloudflare R2 when `R2_*` is set |
-| Payments | Mock until `PAYMENT_*` filled |
+| Payments | Rent: opt-in hosted checkout (see below). Other payment flows: mock. |
 
 ## Product rules (server-side)
 
-- Rent platform fee **5%**
+- Rent platform fee **5% of agreed rent, deducted from the provider, never added to the tenant bill**
 - Inspection **20% / 80%** (transport policy configurable)
 - Roommate connection **₦3,000**
 - Rental chat is available on a published listing without an inspection. Inspection chat still unlocks only after payment. Roommate chat still unlocks only after a paid, accepted connection.
@@ -107,3 +107,20 @@ When the provider is `r2`, send only `Content-Type` on the storage PUT. `X-Max-B
 PYTHONPATH=. pytest -q
 ```
 # Fanecto-Backend-
+
+## Rent requests and tenancy records
+
+Deploy the backend first. Run `alembic upgrade head` (revision `ce8a14b763f9`) on existing databases before serving traffic. Use an isolated database for testing. Prior paid records retain their original amounts. Unpaid legacy requests become `superseded`: send a new agreement from the property chat rather than silently changing the amount owed.
+
+- POST `/api/v1/payments/rent-requests` from the owner or assigned agent in a rental chat: `conversation_id`, `property_id`, `to_user_id`, `annual_rent` (legacy name, now rent for the **entire** term, whole NGN), `months` (3/6/12), `deposit`, `period_start`, `due_date` and `notes` (include deposit return terms). Dates use YYYY-MM-DD, Africa/Lagos. Expiry is exclusive, calculated in calendar months. A renewal includes `renewal_of` and starts at the previous expiry; it does not take a second unit.
+- POST `/api/v1/payments/rent-requests/{id}/respond` with `action` accept/decline (tenant) or withdraw (issuer). Accepting records consent and reserves one unit for 15 minutes. Terms do not change in place. Replacements require a fresh acceptance. POST `/api/v1/payments/rent-requests/{id}/pay` while reserved. The server computes all charges, with the fee rounded half up to whole NGN; deposits are not rent or income.
+- GET `/api/v1/payments/rent-requests` for participant-specific terms, receipts and schedules. Only the sender gets the fee and net amounts. Test payments affect inventory in the test database but not live job totals.
+- Schedule `python -m app.services.rent_reminders` daily for in-app reminders to both parties at 60, 30 and 7 days. Loading notifications also catches up the nearest threshold; duplicate runs are safe.
+
+### Rent checkout configuration (server only)
+
+`RENT_CHECKOUT=auto` enables a simulation only for development SQLite. Otherwise checkout defaults to disabled. `mock` is non-production only. Use `paystack_test` with a test `PAYMENT_SECRET_KEY` on isolated non-production data. The customer returns to `FRONTEND_URL/payments`; configure the Paystack webhook to the deployed API's **/api/v1/payments/rent-webhook** (not the old generic stub). For Paystack-Signature configure `PAYMENT_WEBHOOK_SECRET` with the matching signing secret; without it the endpoint checks the legacy x-paystack-signature with the secret key. Never put secrets in Vite variables.
+
+After testing and agreeing operational payout/refund procedures, live checkout requires explicit `RENT_CHECKOUT=paystack_live`, `ENVIRONMENT=production`, an HTTPS frontend origin, and the matching live secret. This does not activate inspector/roommate payments. Both the signed webhook and the returning tenant's POST to `/api/v1/payments/rent-checkout/{reference}/verify` check status, reference, amount in kobo, currency and mode directly with Paystack. A return URL alone is not proof. Replays cannot consume extra inventory.
+
+Monitor `payments.status='review_required'`: successful charges arriving after the hold or a listing conflict are recorded for manual reconciliation, not allocated a unit. Investigate and refund through the provider where appropriate before reissuing. Expired abandoned checkouts need a new request. This flow records collection, not bank settlement, automated deposit refunds, escrow or landlord payouts.
