@@ -81,6 +81,8 @@ def test_suspension_ban_restore(client, monkeypatch):
 
 
 def test_media_review_appeal(client, monkeypatch):
+    from app.core.config import get_settings
+    monkeypatch.setattr(get_settings(), "chat_media_screening_enabled", True)
     owner, student, payload = setup(client)
     headers = _headers(owner)
     admin = admin_user(client)
@@ -122,3 +124,48 @@ def test_real_ocr():
     buf = io.BytesIO()
     image.save(buf,"PNG")
     assert detect(rental_media.extract(buf.getvalue(),"image/png"))
+
+
+def test_paused_media_scanner_allows_attachments_but_blocks_text(client, monkeypatch):
+    from app.core.config import get_settings
+    monkeypatch.setattr(get_settings(), "chat_media_screening_enabled", False)
+    owner, student, payload = setup(client)
+    url = thread(payload)
+
+    def unavailable(*args):
+        pytest.fail("OCR or voice extraction must not run while paused")
+
+    monkeypatch.setattr(rental_media, "extract", unavailable)
+
+    def upload(token, mime, name="attachment"):
+        headers = _headers(token)
+        slot = client.post("/api/v1/uploads/presign", headers=headers, json={
+            "purpose": "chat_attachment", "content_type": mime,
+        }).json()
+        assert client.put(urlparse(slot["upload_url"]).path, headers={**headers, **slot["headers"]},
+                          content=b"media fixture").status_code == 200
+        return {"object_key": slot["object_key"], "name": name}
+
+    for token, peer in ((owner, student), (student, owner)):
+        for mime in ("image/png", "audio/webm"):
+            attachment = upload(token, mime)
+            response = client.post(url, headers=_headers(token), json={"attachments": [attachment]})
+            assert response.status_code == 200, response.text
+            message = response.json()
+            assert message["attachments"][0]["mime_type"] == mime
+            link = client.get(url + f"/attachments/{message['id']}/0", headers=_headers(peer))
+            assert link.status_code == 200, link.text
+            storage_url = urlparse(link.json()["url"])
+            assert client.get(storage_url.path + "?" + storage_url.query).content == b"media fixture"
+
+    headers = _headers(owner)
+    assert client.get(ME, headers=headers).json()["flags"] == 0
+    safe_media = upload(owner, "image/png")
+    response = client.post(url, headers=headers, json={"body": "Call 08031234567", "attachments": [safe_media]})
+    assert response.status_code == 422
+    assert client.get(ME, headers=headers).json()["flags"] == 1
+    filename = upload(owner, "audio/webm", "Call 08031234568")
+    assert client.post(url, headers=headers, json={"attachments": [filename]}).status_code == 422
+    assert client.get(ME, headers=headers).json()["flags"] == 1
+    document = upload(owner, "application/pdf")
+    assert client.post(url, headers=headers, json={"attachments": [document]}).status_code == 422

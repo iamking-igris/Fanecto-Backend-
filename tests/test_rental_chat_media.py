@@ -5,7 +5,11 @@ from test_properties_api import _register, _headers, _create_property
 
 
 def test_rental_chat_read_receipt_and_private_media(client, monkeypatch):
-    monkeypatch.setattr("app.services.rental_media.extract", lambda *_: "Is the room available?")
+    from app.core.config import get_settings
+    monkeypatch.setattr(get_settings(), "chat_media_screening_enabled", False)
+    def unavailable(*args):
+        raise AssertionError("Media extraction must not run while paused")
+    monkeypatch.setattr("app.services.rental_media.extract", unavailable)
     landlord, landlord_id = _register(client, "landlord")
     student, student_id = _register(client, "student")
     stranger, _ = _register(client, "student")

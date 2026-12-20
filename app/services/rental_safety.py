@@ -74,10 +74,12 @@ async def screen(db, user, thread, body, attachments=None, source="text"):
         return
     parts = [(source, body)] + [("filename", a["name"]) for a in attachments or []]
     copies = []
-    for item in attachments or []:
-        data, transcript = await rental_media.worker(rental_media.scan, item)
-        copies.append((item, data))
-        parts.append(("image" if item["mime_type"].startswith("image/") else "voice", transcript))
+    media_screening = get_settings().chat_media_screening_enabled
+    if media_screening:
+        for item in attachments or []:
+            data, transcript = await rental_media.worker(rental_media.scan, item)
+            copies.append((item, data))
+            parts.append(("image" if item["mime_type"].startswith("image/") else "voice", transcript))
     if len(parts) > 1:
         parts.append(("combined", " ".join(value for _, value in parts)))
     hit = next(((kind, match) for kind, value in parts if (match := detect(value))), None)
@@ -85,8 +87,15 @@ async def screen(db, user, thread, body, attachments=None, source="text"):
         await db.scalar(select(User.id).where(User.id == user.id).with_for_update())
         await ensure_active(db, user.id)
     if not hit:
+        # Media OCR/ASR is paused by default. Preserve private immutable copies
+        # and upload checks without depending on Tesseract or Whisper.
+        error = "Attachment could not be prepared. Nothing sent. Please retry."
+        if not media_screening:
+            for item in attachments or []:
+                data = await rental_media.worker(rental_media.read_attachment, item, error_message=error)
+                copies.append((item, data))
         for item, data in copies:
-            await rental_media.worker(rental_media.publish, user.id, item, data)
+            await rental_media.worker(rental_media.publish, user.id, item, data, error_message=error)
         return
     kind, (reason, definite, normalized, pos) = hit
     message = "Message blocked. Keep contact and payments on Fanecto."
