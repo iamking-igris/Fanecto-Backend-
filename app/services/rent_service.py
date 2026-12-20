@@ -22,6 +22,7 @@ from app.services.property_status import mark_property_rented
 
 LAGOS = ZoneInfo("Africa/Lagos")
 OPEN = ("awaiting_acceptance", "awaiting_payment")
+MAX_RENT_MONTHS = 120
 
 
 def now():
@@ -103,7 +104,38 @@ async def valid_payment(db, req):
     ))
 
 
+def rental_term(start: date, months: int | None, end: date | None) -> tuple[date, int]:
+    """Resolve exactly one duration input; stored dates are authoritative.
+
+    Keep months positive for existing tenancy/legacy-record detection. For a
+    partial calendar month, round up only this compatibility field, not expiry.
+    """
+    if (months is None) == (end is None):
+        raise ValidationAppError("Choose a duration in months or an exact end date")
+    if months is not None:
+        if not 1 <= months <= MAX_RENT_MONTHS:
+            raise ValidationAppError("Rent duration must be between 1 and 120 months")
+        try:
+            return start + relativedelta(months=months), months
+        except (ValueError, OverflowError):
+            raise ValidationAppError("Tenancy end date is out of range")
+    assert end is not None
+    if end <= start:
+        raise ValidationAppError("Tenancy end date must be after the start date")
+    try:
+        limit = start + relativedelta(months=MAX_RENT_MONTHS)
+    except (ValueError, OverflowError):
+        limit = date.max
+    if end > limit:
+        raise ValidationAppError("Rent duration cannot exceed 10 years")
+    count = (end.year - start.year) * 12 + end.month - start.month
+    if start + relativedelta(months=count) < end:
+        count += 1
+    return end, max(1, count)
+
+
 async def create_rent_request(db: AsyncSession, *, user: User, body):
+    end, term_months = rental_term(body.period_start, body.months, body.period_end)
     # annual_rent is the legacy wire name for rent for the whole agreed term.
     amount = body.annual_rent
     req = Rent(
@@ -111,8 +143,8 @@ async def create_rent_request(db: AsyncSession, *, user: User, body):
         to_user_id=body.to_user_id, annual_rent=amount, deposit=body.deposit,
         total_payable=amount + body.deposit, fanecto_fee=rental_platform_fee(amount),
         conversation_id=body.conversation_id, renewal_of=body.renewal_of,
-        period_start=body.period_start.isoformat(), months=body.months,
-        period_end=(body.period_start + relativedelta(months=body.months)).isoformat(),
+        period_start=body.period_start.isoformat(), months=term_months,
+        period_end=end.isoformat(),
         notes=(body.notes or "").strip() or None, due_date=body.due_date.isoformat(),
         status="awaiting_acceptance",
     )
