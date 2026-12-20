@@ -46,15 +46,13 @@ def calculate_inspection_fees(
     else:
         split_basis = inspection_fee + other_fee
     fanecto = int_naira(split_basis * settings.inspection_platform_rate)
-    inspector = split_basis - fanecto
-    if policy == "pass_through_inspector":
-        inspector += transport_fee
+    inspector = total
     return InspectionFeeBreakdown(
         inspection_fee=inspection_fee,
         transport_fee=transport_fee,
         other_fee=other_fee,
         other_label=other_label,
-        total_payable=total,
+        total_payable=total + fanecto,
         split_basis=split_basis,
         fanecto_share=fanecto,
         inspector_share=inspector,
