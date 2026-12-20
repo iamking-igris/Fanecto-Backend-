@@ -1,4 +1,4 @@
-"""Screen private bytes before publishing a fresh, server-only copy."""
+"""Prepare private attachments, with optional OCR and voice transcription."""
 import asyncio
 import io
 import subprocess
@@ -73,26 +73,32 @@ def publish(uid, item, data):
     item["object_key"] = key
 
 
-def scan(item):
+def read_attachment(item):
+    """Retain type, byte limit and exact-size checks even when OCR/ASR is disabled."""
     mime = item["mime_type"]
     if not mime.startswith(("image/", "audio/")):
-        raise ValidationAppError("Videos and documents can't be checked here. Send text, a photo or a voice note.")
+        raise ValidationAppError("Videos and documents are not supported in this chat. Send text, a photo or a voice note.")
     if item["size"] > 8*1024*1024:
         raise ValidationAppError("Choose a file under 8 MB.")
     data = read(item["object_key"], item["size"])
     if len(data) != item["size"]:
         raise ValidationAppError("The attachment changed. Please upload again.")
-    return data, extract(data, mime)
+    return data
+
+
+def scan(item):
+    data = read_attachment(item)
+    return data, extract(data, item["mime_type"])
 
 
 slots = asyncio.Semaphore(2)
 
 
-async def worker(fn, *args):
+async def worker(fn, *args, error_message="Safety check unavailable. Nothing sent or flagged. Retry or send text."):
     try:
         async with slots:
             return await run_in_threadpool(fn, *args)
     except ValidationAppError:
         raise
     except Exception:
-        raise ValidationAppError("Safety check unavailable. Nothing sent or flagged. Retry or send text.") from None
+        raise ValidationAppError(error_message) from None

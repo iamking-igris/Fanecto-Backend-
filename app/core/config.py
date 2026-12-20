@@ -39,6 +39,7 @@ class Settings(BaseSettings):
     r2_public_base_url: str = ""
     r2_endpoint_url: str = ""
 
+    chat_media_screening_enabled: bool = False
     chat_whisper_path: str = ""
     rent_checkout: Literal["auto", "disabled", "mock", "paystack_test", "paystack_live"] = "auto"
     payment_provider: str = ""
