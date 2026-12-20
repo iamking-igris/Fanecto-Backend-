@@ -24,7 +24,8 @@ class RentRequestCreate(BaseModel):
     to_user_id: str
     annual_rent: int = Field(gt=0, le=1_000_000_000, strict=True)
     deposit: int = Field(default=0, ge=0, le=1_000_000_000, strict=True)
-    months: Literal[3, 6, 12]
+    months: int | None = Field(default=None, ge=1, le=rentals.MAX_RENT_MONTHS, strict=True)
+    period_end: date | None = None  # Exact dates are an alternative to months.
     period_start: date = Field(le=date(9997, 12, 31))
     due_date: date
     notes: str | None = Field(default=None, max_length=2500)

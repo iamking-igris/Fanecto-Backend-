@@ -41,7 +41,7 @@ def test_private_fee_acceptance_and_renewal(client, monkeypatch):
     assert send(client, owner, dict(data, to_user_id=uid)).status_code == 403
     assert send(client, owner, dict(data, fanecto_fee=1)).status_code == 422
     assert send(client, owner, dict(data, deposit=-1)).status_code == 422
-    assert send(client, owner, dict(data, months=13)).status_code == 422
+    assert send(client, owner, dict(data, months=0)).status_code == 422
     sent = send(client, owner, data).json()
     rid = sent["id"]
     assert sent["fanecto_fee"] == 12500 and sent["net_rent"] == 237500
@@ -132,6 +132,48 @@ def test_hosted_verification_webhook_and_replay(client, monkeypatch):
     assert len(client.get("/api/v1/payments/history", headers=_headers(tenant)).json()) == 1
     assert requests(client, owner)[0]["test"]
 
+
+def test_custom_rental_periods(client):
+    owner, tenant, data = setup(client)
+    start = rent_service.date.fromisoformat(data["period_start"])
+    end = start + timedelta(days=43)
+    exact = {k: v for k, v in data.items() if k != "months"}
+    assert send(client, owner, dict(data, months=121)).status_code == 422
+    assert send(client, owner, dict(data, months=1.5)).status_code == 422
+    assert send(client, owner, dict(exact, period_end=start.isoformat())).status_code == 422
+    assert send(client, owner, dict(exact, period_end=(start-timedelta(days=1)).isoformat())).status_code == 422
+    assert send(client, owner, exact).status_code == 422
+    assert send(client, owner, dict(data, period_end=end.isoformat())).status_code == 422
+    assert send(client, owner, dict(exact, period_end=(start+timedelta(days=4000)).isoformat())).status_code == 422
+
+    # 1 year + 4 months is a regular calendar-month term.
+    custom = send(client, owner, dict(data, months=16))
+    assert custom.status_code == 200, custom.text
+    assert custom.json()["months"] == 16
+    assert custom.json()["period_end"] == (start + rent_service.relativedelta(months=16)).isoformat()
+    assert decide(client, owner, custom.json()["id"], "withdraw").status_code == 200
+
+    # Exact irregular terms retain their requested expiration date through payment.
+    sent = send(client, owner, dict(exact, period_end=end.isoformat()))
+    assert sent.status_code == 200, sent.text
+    record = sent.json()
+    rid = record["id"]
+    assert record["months"] == 2
+    assert record["period_end"] == end.isoformat()
+    assert decide(client, tenant, rid).status_code == 200
+    assert pay(client, tenant, rid).status_code == 200
+    receipt = next(row for row in requests(client, tenant) if row["id"] == rid)
+    assert receipt["status"] == "paid"
+    assert receipt["period_end"] == end.isoformat()
+    assert receipt["total_payable"] == record["total_payable"]
+    renewal_end = end + timedelta(days=21)
+    renewed = send(client, owner, dict(exact, period_start=end.isoformat(),
+                                     period_end=renewal_end.isoformat(), renewal_of=rid))
+    assert renewed.status_code == 200, renewed.text
+    assert renewed.json()["months"] == 1
+    assert renewed.json()["period_end"] == renewal_end.isoformat()
+    assert decide(client, tenant, renewed.json()["id"]).status_code == 200
+    assert pay(client, tenant, renewed.json()["id"]).status_code == 200
 
 def test_production_does_not_enable_mock(monkeypatch):
     s = get_settings()
