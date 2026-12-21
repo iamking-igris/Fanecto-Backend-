@@ -7,7 +7,7 @@ import json
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 
 from app.core.config import get_settings
 from app.core.exceptions import ConflictError, ForbiddenError, NotFoundError, ValidationAppError
@@ -16,6 +16,7 @@ from app.models.inspection import Inspection, InspectionAccessAuthorization, Ins
 from app.models.payment import LedgerEntry, Payment, Refund
 from app.models.platform import Notification
 from app.models.roommate import RoommateConnection, RoommateListing
+from app.services import roommate_service as roommates
 
 CAPTURED = {"captured", "settlement_pending", "settled"}
 
@@ -96,49 +97,33 @@ async def inspection_checkout(db, user, quote_id):
     return await start(db, p, user)
 
 
-async def listing_available(db, listing):
-    if not listing or listing.status != "active":
-        return False
-    accepted = await db.scalar(select(func.count()).select_from(RoommateConnection).where(
-        RoommateConnection.listing_id == listing.id, RoommateConnection.paid.is_(True),
-        RoommateConnection.status == "accepted"))
-    pending = await db.scalar(select(RoommateConnection.id).where(
-        RoommateConnection.listing_id == listing.id, RoommateConnection.paid.is_(True),
-        RoommateConnection.status == "pending").limit(1))
-    return accepted < listing.roommates_wanted and not pending
-
-
-async def roommate_checkout(db, user, listing_id):
-    listing = await db.get(RoommateListing, listing_id, with_for_update=True)
-    if not listing or listing.status != "active":
-        raise NotFoundError("Listing not available")
-    if user.role not in {"student", "seeker"} or listing.creator_id == user.id:
-        raise ForbiddenError("Not eligible for this connection")
-    existing = await db.scalar(select(RoommateConnection).where(
-        RoommateConnection.listing_id == listing_id, RoommateConnection.seeker_id == user.id,
-        RoommateConnection.status.in_(["payment_pending", "payment_review", "pending", "accepted"])
-    ))
-    if existing:
-        if existing.paid or existing.status != "payment_pending":
-            raise ConflictError("You already have an active or unresolved connection")
-        p = await db.get(Payment, existing.payment_id)
-        if not p or p.payer_id != user.id or p.roommate_connection_id != existing.id:
+async def roommate_checkout(db, user, connection_id):
+    connection = await db.get(RoommateConnection, connection_id)
+    if not connection or connection.seeker_id != user.id or user.role not in {"student", "seeker"}:
+        raise NotFoundError("Connection not found")
+    listing = await db.get(RoommateListing, connection.listing_id, with_for_update=True, populate_existing=True)
+    await db.refresh(connection, with_for_update=True)
+    if connection.paid and connection.status == "accepted" and connection.payment_id:
+        p = await db.get(Payment, connection.payment_id)
+        if p and p.payer_id == user.id and p.roommate_connection_id == connection.id:
+            return connection, result(p)
+    if not roommates.available(listing) or roommates.expired(connection):
+        raise ConflictError("The listing or approval has expired. Request again if available.")
+    if connection.status not in {"approved", "checkout_pending"} or connection.paid:
+        raise ConflictError("The owner must approve your request before checkout")
+    if connection.payment_id:
+        p = await db.get(Payment, connection.payment_id)
+        if not p or p.payer_id != user.id or p.kind != "roommate" or p.roommate_connection_id != connection.id:
             raise ConflictError("Invalid payment association")
-        connection = existing
     else:
-        if not await listing_available(db, listing):
-            raise ConflictError("Listing is not accepting another connection right now")
         fee = get_settings().roommate_connection_fee_ngn
-        connection = RoommateConnection(id=str(uuid.uuid4()), listing_id=listing.id,
-                       seeker_id=user.id, creator_id=listing.creator_id,
-                       status="payment_pending", paid=False, chat_unlocked=False)
         p = new_payment(user, "roommate", fee, "roommate-" + connection.id,
                         roommate_connection_id=connection.id, fanecto_fee=fee, inspector_share=0)
         connection.payment_id = p.id
-        db.add_all([connection, p])
+        connection.status = "checkout_pending"
+        db.add(p)
         await db.flush()
     payment = await start(db, p, user)
-    # Endpoint can return checkout URL to this authenticated payer only.
     await db.refresh(connection)
     return connection, payment
 
@@ -153,7 +138,7 @@ async def confirm(db, reference, user=None, *, internal_mock=False):
         quote = await db.scalar(select(InspectionQuote).where(InspectionQuote.payment_id == p.id).with_for_update())
     else:
         connection = await db.get(RoommateConnection, p.roommate_connection_id)
-        listing = await db.get(RoommateListing, connection.listing_id, with_for_update=True) if connection else None
+        listing = await db.get(RoommateListing, connection.listing_id, with_for_update=True, populate_existing=True) if connection else None
         if connection:
             await db.refresh(connection, with_for_update=True)
     await db.refresh(p, with_for_update=True)
@@ -175,9 +160,9 @@ async def confirm(db, reference, user=None, *, internal_mock=False):
                       InspectionQuote.inspection_id == job.id, InspectionQuote.version > quote.version))
                  and (not quote.expires_at or quote.expires_at.replace(tzinfo=timezone.utc) >= datetime.now(timezone.utc)))
     else:
-        valid = (connection and await listing_available(db, listing) and connection.payment_id == p.id
-                 and connection.seeker_id == p.payer_id and connection.status == "payment_pending"
-                 and not connection.paid)
+        valid = (connection and roommates.available(listing) and connection.payment_id == p.id
+                 and connection.seeker_id == p.payer_id and connection.status == "checkout_pending"
+                 and not roommates.expired(connection) and not connection.paid)
     p.status = "captured" if valid else "review_required"
     meta = metadata(p)
     meta.pop("checkout_url", None)
@@ -201,8 +186,9 @@ async def confirm(db, reference, user=None, *, internal_mock=False):
         await ensure_inspection_conversation(db, inspection=job)
         db.add(Notification(user_id=job.inspector_id, title="Inspection payment confirmed", body="Await property access approval.", kind="inspection", link="/inspector/inspections"))
     else:
-        connection.status, connection.paid = "pending", True
-        db.add(Notification(user_id=connection.creator_id, title="New roommate connection request",
-                            body="A seeker has paid the connection fee.", kind="roommate", link="/roommates"))
+        connection.paid = True
+        await roommates.unlock_chat(db, connection)
+        roommates.notify(db, connection.creator_id, "Roommate connection ready", "The student paid the connection fee. Your chat is now open.", tab="requests")
+        roommates.notify(db, connection.seeker_id, "Roommate payment confirmed", "Your connection is ready. Open Messages to chat.")
     await db.flush()
     return result(p)

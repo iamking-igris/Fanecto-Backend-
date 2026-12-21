@@ -315,7 +315,7 @@ async def require_open_conversation(db: AsyncSession, *, user: User, conversatio
             )
         )
         connection = conn.scalar_one_or_none()
-        if connection and (not connection.paid or connection.status == "declined" or not connection.chat_unlocked):
+        if not connection or not connection.paid or connection.status != "accepted" or not connection.chat_unlocked:
             raise ForbiddenError("Roommate chat is only available after paid and accepted connection")
 
     if conv.restricted:

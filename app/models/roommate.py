@@ -24,6 +24,8 @@ class RoommateListing(Base):
     contribution_ngn: Mapped[int] = mapped_column(Integer, nullable=False)
     roommates_wanted: Mapped[int] = mapped_column(Integer, default=1)
     status: Mapped[str] = mapped_column(String(32), default="active", index=True)
+    availability_confirmed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    availability_reminded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     amenities_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     gender_preference: Mapped[str | None] = mapped_column(String(32), nullable=True)
     move_in_date: Mapped[str | None] = mapped_column(String(32), nullable=True)
@@ -50,7 +52,8 @@ class RoommateConnection(Base):
     listing_id: Mapped[str] = mapped_column(String(36), index=True)
     seeker_id: Mapped[str] = mapped_column(String(36), index=True)
     creator_id: Mapped[str] = mapped_column(String(36), index=True)
-    status: Mapped[str] = mapped_column(String(32), default="pending")  # pending|accepted|declined
+    status: Mapped[str] = mapped_column(String(32), default="pending")  # pending|approved|checkout_pending|accepted|declined|expired|payment_review|legacy payment_pending
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     paid: Mapped[bool] = mapped_column(Boolean, default=False)
     chat_unlocked: Mapped[bool] = mapped_column(Boolean, default=False)
     payment_id: Mapped[str | None] = mapped_column(String(36), nullable=True)

@@ -4,7 +4,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 import pytest
 import app.models
-from app.core.exceptions import NotFoundError
+from app.core.exceptions import ConflictError, NotFoundError
 from app.database.base import Base
 from app.models.inspection import Inspection, InspectionQuote
 from app.models.messaging import Conversation
@@ -12,7 +12,7 @@ from app.models.payment import LedgerEntry, Payment, Refund
 from app.models.roommate import RoommateConnection, RoommateListing
 from app.models.user import User
 from app.services import hosted_collection as h
-from app.services.roommate_service import decide_connection
+from app.services.roommate_service import decide_connection, request_connection
 
 
 @pytest.mark.asyncio
@@ -60,16 +60,22 @@ async def test_hosted_collection_is_idempotent_and_unlocks_only_after_verified(m
             assert quote.status == "paid" and job.chat_unlocked and job.conversation_id
             assert await db.scalar(select(func.count()).select_from(LedgerEntry)) == 1
             await db.commit()
-            c, pay = await h.roommate_checkout(db, student, listing.id)
-            assert not c.paid and c.status == "payment_pending" and not c.chat_unlocked
-            c2, pay2 = await h.roommate_checkout(db, student, listing.id)
+            c = await request_connection(db, student, listing.id)
+            assert c.status == "pending" and not c.paid and not c.payment_id
+            with pytest.raises(ConflictError):
+                await h.roommate_checkout(db, student, c.id)
+            await decide_connection(db, user=owner, connection_id=c.id, accept=True)
+            assert c.status == "approved" and not c.chat_unlocked
+            c, pay = await h.roommate_checkout(db, student, c.id)
+            assert not c.paid and c.status == "checkout_pending" and not c.chat_unlocked
+            c2, pay2 = await h.roommate_checkout(db, student, c.id)
             assert c2.id == c.id and pay["reference"] == pay2["reference"] and len(initialized) == 2
             assert (await h.confirm(db, pay["reference"], student))["status"] == "pending"
             verified.add(pay["reference"])
             assert (await h.confirm(db, pay["reference"], student))["status"] == "captured"
-            assert c.paid and c.status == "pending" and not c.chat_unlocked
-            await decide_connection(db, user=owner, connection_id=c.id, accept=True)
-            assert c.chat_unlocked and c.status == "accepted"
+            assert c.paid and c.chat_unlocked and c.status == "accepted" and c.conversation_id
+            assert (await h.confirm(db, pay["reference"]))["status"] == "captured"
+            assert await db.scalar(select(func.count()).select_from(Conversation).where(Conversation.context == "roommate")) == 1
             assert await db.scalar(select(func.count()).select_from(Payment)) == 2
             assert await db.scalar(select(func.count()).select_from(LedgerEntry)) == 2
     finally:
@@ -96,9 +102,12 @@ async def test_late_roommate_capture_queues_refund_not_access(monkeypatch):
             student = User(id="s", role="student", email="s@example.org", display_name="Student")
             listing = RoommateListing(id="r", creator_id="owner", title="Room", location="Lagos",
                                       contribution_ngn=100000)
-            db.add_all([student, listing])
+            owner = User(id="owner", role="student", email="owner@example.org", display_name="Owner")
+            db.add_all([student, owner, listing])
             await db.commit()
-            c, pay = await h.roommate_checkout(db, student, "r")
+            c = await request_connection(db, student, listing.id)
+            await decide_connection(db, user=owner, connection_id=c.id, accept=True)
+            c, pay = await h.roommate_checkout(db, student, c.id)
             listing.status = "closed"
             await db.commit()
             assert (await h.confirm(db, pay["reference"], student))["status"] == "review_required"
