@@ -125,3 +125,84 @@ async def test_inspector_payout_setup_http(monkeypatch):
                 assert (await db.scalars(p.select(p.Transfer))).all() == []
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["timeout", "network", "503", "429", "200_rejected", "recipient"])
+async def test_transient_lookup_retry_and_safe_errors(monkeypatch, caplog, failure):
+    from fastapi import HTTPException
+
+    settings = p.get_settings()
+    monkeypatch.setattr(settings, "environment", "staging")
+    monkeypatch.setattr(settings, "payout_test_enabled", True)
+    monkeypatch.setattr(settings, "payment_secret_key", "sk_test_fixture")
+    monkeypatch.setattr(p, "RESOLVE_BACKOFF", 0)
+    calls = []
+
+    def gateway(request):
+        calls.append(request.url.path)
+        if failure == "timeout" and len(calls) == 1:
+            raise httpx.ReadTimeout("private upstream message", request=request)
+        if failure == "network" and len(calls) == 1:
+            raise httpx.ConnectError("private upstream message", request=request)
+        if failure == "503":
+            return httpx.Response(503, json={"status": False, "message": "private upstream message"})
+        if failure == "429":
+            return httpx.Response(429, json={"status": False})
+        if failure == "200_rejected":
+            return httpx.Response(200, json={"status": False, "message": "private upstream message"})
+        if failure == "recipient":
+            assert request.method == "POST"
+            return httpx.Response(503, json={"status": False})
+        assert request.method == "GET"
+        assert request.url.params["bank_code"] == "057"
+        return httpx.Response(200, json={"status": True, "data": {
+            "account_name": "John Doe", "account_number": "1000000001",
+        }})
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(p.httpx, "AsyncClient", lambda **kw: real_client(transport=httpx.MockTransport(gateway), **kw))
+    if failure in {"timeout", "network"}:
+        result = await p.pay("bank/resolve", params={"bank_code": "057", "account_number": "1000000001"})
+        assert result["data"]["account_name"] == "John Doe"
+        assert calls == ["/bank/resolve", "/bank/resolve"]
+    else:
+        with pytest.raises(HTTPException) as error:
+            if failure == "recipient":
+                await p.pay("transferrecipient", {"account_number": "1000000001"})
+            else:
+                await p.pay("bank/resolve", params={"bank_code": "057", "account_number": "1000000001"})
+        assert error.value.status_code == (429 if failure == "429" else 502)
+        assert len(calls) == (2 if failure == "503" else 1)
+        if failure == "503":
+            assert error.value.detail == {"code": "payout_resolve_upstream"}
+        if failure == "200_rejected":
+            assert error.value.detail == {"code": "payout_resolve_response"}
+        assert "private upstream message" not in str(error.value.detail)
+    assert "private upstream message" not in caplog.text
+    assert "1000000001" not in caplog.text
+    assert "sk_test_fixture" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_persistent_timeout_never_produces_verification(monkeypatch):
+    from fastapi import HTTPException
+
+    settings = p.get_settings()
+    monkeypatch.setattr(settings, "environment", "staging")
+    monkeypatch.setattr(settings, "payout_test_enabled", True)
+    monkeypatch.setattr(settings, "payment_secret_key", "sk_test_fixture")
+    monkeypatch.setattr(p, "RESOLVE_BACKOFF", 0)
+    calls = []
+
+    def gateway(request):
+        calls.append(request.url.path)
+        raise httpx.ReadTimeout("unavailable", request=request)
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(p.httpx, "AsyncClient", lambda **kw: real_client(transport=httpx.MockTransport(gateway), **kw))
+    with pytest.raises(HTTPException) as err:
+        await p.pay("bank/resolve", params={"bank_code": "057", "account_number": "1000000001"})
+    assert err.value.status_code == 504
+    assert err.value.detail == {"code": "payout_resolve_timeout"}
+    assert calls == ["/bank/resolve", "/bank/resolve"]
