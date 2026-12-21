@@ -1,4 +1,4 @@
-"""Isolated Paystack sandbox. No live disbursement path."""
+"""Administratively approved Paystack payouts, isolated by environment."""
 import logging
 import hashlib
 import hmac
@@ -21,7 +21,7 @@ from app.database.base import Base
 from app.database.session import get_db
 from app.models import User, Payment, Refund, RentPaymentRequest, Inspection, InspectionQuote, Notification
 
-router = APIRouter(prefix="/payouts", tags=["Sandbox payouts"])
+router = APIRouter(prefix="/payouts", tags=["Provider payouts"])
 class RedactResolve(logging.Filter):
     def filter(self, record):
         return "/bank/resolve?" not in record.getMessage()
@@ -35,8 +35,8 @@ def now():
     return datetime.now(timezone.utc)
 
 
-class Destination(Base):
-    __tablename__ = "sandbox_destinations"
+class DestinationFields:
+
     uid = Column(String(36), primary_key=True)
     bank = Column(String(160), nullable=False)
     last4 = Column(String(4), nullable=False)
@@ -46,9 +46,8 @@ class Destination(Base):
     confirmed = Column(DateTime(timezone=True), default=now, nullable=False)
 
 
-class Transfer(Base):
-    __tablename__ = "sandbox_transfers"
-    __table_args__ = (UniqueConstraint("payment", "uid"),)
+class TransferFields:
+
     ref = Column(String(64), primary_key=True, default=lambda: "fan-" + uuid.uuid4().hex)
     payment = Column(String(36), nullable=False)
     uid = Column(String(36), nullable=False, index=True)
@@ -62,11 +61,48 @@ class Transfer(Base):
     created = Column(DateTime(timezone=True), default=now, nullable=False)
 
 
-def key():
+class Destination(DestinationFields, Base):
+    __tablename__ = "sandbox_destinations"
+
+
+class LiveDestination(DestinationFields, Base):
+    __tablename__ = "live_destinations"
+
+
+class Transfer(TransferFields, Base):
+    __tablename__ = "sandbox_transfers"
+    __table_args__ = (UniqueConstraint("payment", "uid"),)
+
+
+class LiveTransfer(TransferFields, Base):
+    __tablename__ = "live_transfers"
+    __table_args__ = (UniqueConstraint("payment", "uid"),)
+
+
+def payout_mode():
     s = get_settings()
-    if s.is_production or not s.payout_test_enabled or not s.payment_secret_key.startswith("sk_test_"):
-        raise HTTPException(503, "Test payouts are disabled. Configure a staging test key.")
-    return s.payment_secret_key
+    if not s.is_production and s.payout_test_enabled and s.payment_secret_key.startswith("sk_test_"):
+        return "test"
+    if s.is_production and s.payout_live_enabled and s.payment_secret_key.startswith("sk_live_"):
+        return "live"
+    raise HTTPException(503, "Payouts are disabled for this environment.")
+
+
+def key():
+    payout_mode()
+    return get_settings().payment_secret_key
+
+
+def destination_model():
+    return LiveDestination if payout_mode() == "live" else Destination
+
+
+def transfer_model():
+    return LiveTransfer if payout_mode() == "live" else Transfer
+
+
+def payment_providers():
+    return ("paystack",) if payout_mode() == "live" else ("mock", "paystack_test")
 
 
 def provider(user=Depends(get_current_user)):
@@ -112,7 +148,7 @@ def limit(uid):
 
 @router.get("/banks")
 async def banks(user=Depends(provider)):
-    if _directory.get("expires", 0) > time.monotonic():
+    if _directory.get("mode") == payout_mode() and _directory.get("expires", 0) > time.monotonic():
         return _directory["rows"]
     rows = {}
     for page in range(1, 21):
@@ -126,7 +162,7 @@ async def banks(user=Depends(provider)):
     result = sorted([dict(code=k, name=v) for k, v in rows.items()], key=lambda x: x["name"])
     if not result:
         raise HTTPException(502, "No supported banks returned.")
-    _directory.update(rows=result, expires=time.monotonic()+3600)
+    _directory.update(rows=result, expires=time.monotonic()+3600, mode=payout_mode())
     return result
 
 
@@ -182,16 +218,17 @@ async def save(body: Confirm, user=Depends(provider), db=Depends(get_db)):
     data = (await pay("transferrecipient", dict(type="nuban", currency="NGN", name=name,
                                                 account_number=body.number, bank_code=body.bank)))["data"]
     details = data.get("details") or {}
-    if (data.get("domain") != "test" or not data.get("active") or not data.get("recipient_code")
+    if (data.get("domain") != payout_mode() or not data.get("active") or not data.get("recipient_code")
             or details.get("account_number") != body.number or details.get("bank_code") != body.bank):
         raise HTTPException(409, "Recipient did not match the confirmed account.")
-    d = await db.get(Destination, user.id, with_for_update=True)
+    D = destination_model()
+    d = await db.get(D, user.id, with_for_update=True)
     if not d:
-        d = Destination(uid=user.id)
+        d = D(uid=user.id)
         db.add(d)
     d.bank, d.name, d.last4 = bank, name, body.number[-4:]
     d.version, d.recipient, d.confirmed = uuid.uuid4().hex, data["recipient_code"], now()
-    db.add(Notification(user_id=user.id, title="Test payout account updated", body=f"{bank} ending {d.last4}"))
+    db.add(Notification(user_id=user.id, title=("Test payout account updated" if payout_mode() == "test" else "Payout account updated"), body=f"{bank} ending {d.last4}"))
     await db.flush()
     return masked(d)
 
@@ -203,12 +240,13 @@ def receipt(t):
 
 @router.get("/me")
 async def mine(user=Depends(provider), db=Depends(get_db)):
-    rows = await db.scalars(select(Transfer).where(Transfer.uid == user.id).order_by(Transfer.created.desc()))
-    return dict(account=masked(await db.get(Destination, user.id)), history=[receipt(t) for t in rows])
+    T, D = transfer_model(), destination_model()
+    rows = await db.scalars(select(T).where(T.uid == user.id).order_by(T.created.desc()))
+    return dict(mode=payout_mode(), account=masked(await db.get(D, user.id)), history=[receipt(t) for t in rows])
 
 
 async def eligible(db, p):
-    if not p or p.provider not in ("mock", "paystack_test") or p.currency != "NGN" or p.status != "captured":
+    if not p or p.provider not in payment_providers() or p.currency != "NGN" or p.status != "captured":
         return
     if await db.scalar(select(Refund.id).where(Refund.payment_id == p.id, Refund.status.not_in(["failed","cancelled"]))):
         return
@@ -245,7 +283,9 @@ async def eligible(db, p):
             from app.services.rental_safety import standing, history
             if standing(await history(db, uid))["status"] != "active":
                 return
-        d = await db.get(Destination, uid)
+        if payout_mode() == "live" and u.verification_status != "verified":
+            return
+        d = await db.get(destination_model(), uid)
         people.append(dict(uid=uid, role=u.role, profile=u.display_name, account=masked(d),
                            mismatch=bool(d and d.name.casefold() != u.display_name.casefold())))
     return dict(payment=p.id, kind=p.kind, amount=amount, people=people)
@@ -254,14 +294,20 @@ async def eligible(db, p):
 @router.get("/review")
 async def review(user=Depends(admin), db=Depends(get_db)):
     items = []
-    payments = await db.scalars(select(Payment).where(Payment.provider.in_(["mock","paystack_test"]),
-        Payment.status=="captured", ~Payment.id.in_(select(Transfer.payment))))
+    T = transfer_model()
+    payments = await db.scalars(select(Payment).where(Payment.provider.in_(payment_providers()),
+        Payment.status=="captured", ~Payment.id.in_(select(T.payment))))
     for p in payments:
         item = await eligible(db, p)
         if item:
             items.append(item)
-    rows = await db.scalars(select(Transfer).order_by(Transfer.created.desc()))
-    return dict(items=items, history=[receipt(t) for t in rows])
+    rows = await db.scalars(select(T).order_by(T.created.desc()))
+    refunds = await db.execute(select(Refund, Payment).join(Payment, Payment.id == Refund.payment_id)
+        .where(Payment.provider.in_(payment_providers()), Refund.status.in_(["initiated", "processing", "needs-attention", "failed"]))
+        .order_by(Refund.created_at.desc()))
+    return dict(mode=payout_mode(), items=items, history=[receipt(t) for t in rows],
+                refunds=[dict(id=r.id, payment=p.id, reference=p.provider_reference,
+                              amount=r.amount, status=r.status, reason=r.reason) for r,p in refunds])
 
 
 class Approval(BaseModel):
@@ -272,9 +318,10 @@ class Approval(BaseModel):
 
 @router.post("/review/{pid}")
 async def approve(pid: str, body: Approval, user=Depends(admin), db=Depends(get_db)):
+    T, D = transfer_model(), destination_model()
     p = await db.get(Payment, pid, with_for_update=True)
     item = await eligible(db, p)
-    if not item or not body.reviewed or await db.scalar(select(Transfer.ref).where(Transfer.payment == pid)):
+    if not item or not body.reviewed or await db.scalar(select(T.ref).where(T.payment == pid)):
         raise HTTPException(409, "Already approved or no longer eligible.")
     people = item["people"]
     if any(not x["account"] for x in people) or body.versions != [x["account"]["version"] for x in people]:
@@ -286,10 +333,10 @@ async def approve(pid: str, body: Approval, user=Depends(admin), db=Depends(get_
         amounts = [item["amount"] - body.commission, body.commission]
     for person, amount in zip(people, amounts):
         if amount:
-            d = await db.get(Destination, person["uid"])
+            d = await db.get(D, person["uid"], with_for_update=True)
             if d.version != person["account"]["version"]:
                 raise HTTPException(409, "Account changed.")
-            db.add(Transfer(payment=pid, uid=d.uid, amount=amount, kind=p.kind, recipient=d.recipient,
+            db.add(T(payment=pid, uid=d.uid, amount=amount, kind=p.kind, recipient=d.recipient,
                             destination=d.version, last4=d.last4, admin=user.id))
     try:
         await db.flush()
@@ -300,19 +347,22 @@ async def approve(pid: str, body: Approval, user=Depends(admin), db=Depends(get_
 
 @router.post("/send/{ref}")
 async def send(ref: str, user=Depends(admin), db=Depends(get_db)):
-    t = await db.get(Transfer, ref)
+    T, D = transfer_model(), destination_model()
+    t = await db.get(T, ref)
     if not t or t.status != "approved":
         raise HTTPException(409, "Already submitted or unavailable.")
-    d = await db.get(Destination, t.uid, with_for_update=True)
+    d = await db.get(D, t.uid, with_for_update=True)
     if not d or d.version != t.destination or not await eligible(db, await db.get(Payment, t.payment)):
         raise HTTPException(409, "Eligibility or account changed. Manual review required.")
-    result = await db.execute(update(Transfer).where(Transfer.ref==ref, Transfer.status=="approved").values(status="processing"))
+    result = await db.execute(update(T).where(T.ref==ref, T.status=="approved").values(status="processing"))
     if result.rowcount != 1:
         raise HTTPException(409, "Already submitted.")
     await db.commit()  # Durable claim before contacting the provider. Never retry blindly.
-    await pay("transfer", dict(source="balance", amount=t.amount*100, currency="NGN",
-                               reference=t.ref, recipient=t.recipient, reason="Fanecto sandbox payout"))
-    return receipt(t)
+    data = (await pay("transfer", dict(source="balance", amount=t.amount*100, currency="NGN",
+                               reference=t.ref, recipient=t.recipient, reason="Fanecto " + payout_mode() + " payout")))["data"]
+    # Never report a successful transfer until verified. OTP, if enabled, must
+    # be approved by the business owner through Paystack, not bypassed.
+    return {**receipt(t), "requires_otp": data.get("status") == "otp"}
 
 
 @router.post("/verify/{ref}")
@@ -321,13 +371,13 @@ async def verify(ref: str, user=Depends(admin), db=Depends(get_db)):
 
 
 async def reconcile(db, ref):
-    t = await db.get(Transfer, ref, with_for_update=True)
+    t = await db.get(transfer_model(), ref, with_for_update=True)
     if not t or t.status not in ("processing", "success"):
         raise HTTPException(409, "Transfer not submitted.")
     data = (await pay("transfer/verify/" + t.ref))["data"]
     recipient = data.get("recipient")
     code = recipient.get("recipient_code") if isinstance(recipient, dict) else recipient
-    if (data.get("domain") != "test" or data.get("reference") != t.ref or code != t.recipient
+    if (data.get("domain") != payout_mode() or data.get("reference") != t.ref or code != t.recipient
             or data.get("currency") != "NGN" or data.get("amount") != t.amount*100):
         raise HTTPException(409, "Transfer details did not match.")
     status = data.get("status")
@@ -335,9 +385,25 @@ async def reconcile(db, ref):
         if t.status == "success" and status != "reversed":
             raise HTTPException(409, "Unexpected status.")
         t.status = status
-        db.add(Notification(user_id=t.uid, title="Test payout " + status,
-                            body=f"NGN {t.amount:,} · {t.ref} · No real funds moved."))
+        if t.kind == "inspection":
+            p = await db.get(Payment, t.payment)
+            job = await db.get(Inspection, p.inspection_id) if p else None
+            if job:
+                job.payout_status = "paid" if status == "success" else "failed"
+        label = "Test payout" if payout_mode() == "test" else "Payout"
+        db.add(Notification(user_id=t.uid, title=label + " " + status,
+                            body=f"NGN {t.amount:,} · {t.ref}"))
     return receipt(t)
+
+async def handle_transfer_event(db, event):
+    if event.get("event") not in {"transfer.success", "transfer.failed", "transfer.reversed"}:
+        return
+    ref = (event.get("data") or {}).get("reference")
+    if isinstance(ref, str) and re.fullmatch("fan-[a-f0-9]{32}", ref):
+        t = await db.get(transfer_model(), ref)
+        if t and t.status in ("processing", "success"):
+            await reconcile(db, ref)
+
 
 @router.post("/webhook")
 async def webhook(request: Request, db=Depends(get_db)):
@@ -346,10 +412,84 @@ async def webhook(request: Request, db=Depends(get_db)):
     if not hmac.compare_digest(expected.encode(), request.headers.get("x-paystack-signature", "").encode()):
         raise HTTPException(403, "Invalid signature")
     event = await request.json()
-    if event.get("event") in {"transfer.success", "transfer.failed", "transfer.reversed"}:
-        ref = (event.get("data") or {}).get("reference")
-        if isinstance(ref, str) and re.fullmatch("fan-[a-f0-9]{32}", ref):
-            t = await db.get(Transfer, ref)
-            if t and t.status in ("processing", "success"):
-                await reconcile(db, ref)
+    if event.get("event") == "charge.success":
+        from app.api.v1.endpoints.payments import rent_webhook
+        return await rent_webhook(request, db)
+    await handle_transfer_event(db, event)
     return {"received": True}
+
+
+async def refund_transaction(db, rid):
+    r = await db.get(Refund, rid, with_for_update=True)
+    p = await db.get(Payment, r.payment_id, with_for_update=True) if r else None
+    if (not r or not p or p.provider not in payment_providers()
+            or p.status not in ("refund_pending", "review_required", "refunded")
+            or r.amount != p.amount or r.amount <= 0 or p.currency != "NGN"):
+        raise HTTPException(409, "Refund is not eligible")
+    T = transfer_model()
+    if await db.scalar(select(Refund.id).where(Refund.payment_id == p.id, Refund.id != r.id,
+            Refund.status.in_(["processing", "needs-attention", "processed"])).limit(1)):
+        raise HTTPException(409, "Another refund is already in progress or processed")
+    if await db.scalar(select(T.ref).where(T.payment == p.id)):
+        raise HTTPException(409, "Payout already approved; manual reconciliation required")
+    return r, p
+
+
+async def confirm_refund_status(db, r, p, status):
+    r.status = status
+    if status == "processed":
+        p.status = "refunded"
+    if p.inspection_id:
+        job = await db.get(Inspection, p.inspection_id)
+        if job and job.status == "access_declined":
+            job.refund_status = {"processed": "refunded", "needs-attention": "under_review", "processing": "under_review"}.get(status, status)
+    if status == "processed":
+        db.add(Notification(user_id=p.payer_id, title="Refund processed",
+                            body="Refund confirmed by the payment provider.", kind="payment", link="/payments"))
+
+
+async def transaction_id(p):
+    data = (await pay("transaction/verify/" + p.provider_reference))["data"]
+    if (data.get("domain") != payout_mode() or data.get("reference") != p.provider_reference
+            or data.get("amount") != p.amount*100 or data.get("currency") != p.currency or not data.get("id")):
+        raise HTTPException(409, "Original transaction details did not match")
+    return data["id"]
+
+
+@router.post("/refunds/{rid}/send")
+async def send_refund(rid: str, user=Depends(admin), db=Depends(get_db)):
+    r, p = await refund_transaction(db, rid)
+    if r.status != "initiated":
+        raise HTTPException(409, "Refund already submitted; verify instead")
+    if p.provider == "mock":
+        await confirm_refund_status(db, r, p, "processed")
+        return {"status": r.status}
+    tx = await transaction_id(p)
+    if not tx:
+        raise HTTPException(409, "Transaction unavailable")
+    r.status = "processing"
+    await db.commit()  # Do not retry blindly after an uncertain provider response.
+    await pay("refund", dict(transaction=p.provider_reference, currency="NGN",
+                              amount=r.amount*100, reference="fan-refund-" + r.id))
+    return {"status": "processing"}
+
+
+@router.post("/refunds/{rid}/verify")
+async def verify_refund(rid: str, user=Depends(admin), db=Depends(get_db)):
+    r, p = await refund_transaction(db, rid)
+    if r.status == "processed":
+        return {"status": r.status}
+    if p.provider == "mock" or r.status not in {"processing", "needs-attention", "failed"}:
+        raise HTTPException(409, "Refund not yet submitted")
+    tx = await transaction_id(p)
+    records = (await pay("refund", params={"reference": "fan-refund-" + r.id}))["data"]
+    if not isinstance(records, list) or len(records) != 1:
+        raise HTTPException(409, "Refund not confirmed; reconcile in Paystack before retrying")
+    data = records[0]
+    if (data.get("reference") != "fan-refund-" + r.id or data.get("transaction") != tx or data.get("domain") != payout_mode()
+            or data.get("currency") != "NGN" or data.get("amount") != r.amount*100
+            or data.get("status") not in {"pending", "processing", "needs-attention", "failed", "processed"}):
+        raise HTTPException(409, "Refund details did not match")
+    status = "processing" if data["status"] == "pending" else data["status"]
+    await confirm_refund_status(db, r, p, status)
+    return {"status": r.status}

@@ -93,14 +93,13 @@ async def create_quote(
     other_label: str | None = None,
     note: str | None = None,
 ) -> InspectionQuote:
-    inspection = await db.get(Inspection, inspection_id)
+    inspection = await db.get(Inspection, inspection_id, with_for_update=True)
     if not inspection:
         raise NotFoundError("Inspection not found")
     if not can_act_on_inspection_as_inspector(role=user.role, inspector_id=inspection.inspector_id, user_id=user.id):
         raise ForbiddenError("Only the assigned inspector can quote")
-    if inspection.status in OPEN_INSPECTION_BLOCK - {"requested", "payment_pending"}:
-        if inspection.status not in {"requested", "payment_pending"}:
-            raise ConflictError("Inspection is not open for a new quote")
+    if inspection.status not in {"requested", "payment_pending"} or inspection.paid_at:
+        raise ConflictError("Inspection is not open for a new quote")
 
     fees = calculate_inspection_fees(
         inspection_fee=inspection_fee,
@@ -116,9 +115,10 @@ async def create_quote(
             InspectionQuote.status.in_(["awaiting_student", "accepted", "payment_pending"]),
         )
     )
-    version = 1
+    from sqlalchemy import func
+    version = (await db.scalar(select(func.max(InspectionQuote.version)).where(
+        InspectionQuote.inspection_id == inspection_id)) or 0) + 1
     for q in open_q.scalars().all():
-        version = max(version, q.version + 1)
         q.status = "superseded"
 
     quote = InspectionQuote(
@@ -200,96 +200,6 @@ async def respond_quote(
     return quote
 
 
-async def mark_quote_paid_mock(
-    db: AsyncSession,
-    *,
-    user: User,
-    quote_id: str,
-    idempotency_key: str,
-) -> Payment:
-    """
-    Marks payment captured in development when no provider is configured.
-    Production must verify provider webhooks — never trust client alone.
-    """
-    quote = await db.get(InspectionQuote, quote_id)
-    if not quote:
-        raise NotFoundError("Quote not found")
-    inspection = await db.get(Inspection, quote.inspection_id)
-    if not inspection:
-        raise NotFoundError("Inspection not found")
-    if not can_act_on_inspection_as_client(role=user.role, seeker_id=inspection.seeker_id, user_id=user.id):
-        raise ForbiddenError("Not your inspection")
-    if quote.status not in {"accepted", "payment_pending"}:
-        raise ConflictError("Quote is not payable")
-
-    existing = await db.execute(select(Payment).where(Payment.idempotency_key == idempotency_key))
-    prior = existing.scalar_one_or_none()
-    if prior:
-        return prior
-
-    from app.integrations.payments.factory import get_payment_provider
-    from app.services.messaging_service import ensure_inspection_conversation
-
-    provider = get_payment_provider()
-    reference = f"insp-{uuid.uuid4()}"
-    intent = await provider.create_payment(
-        amount=quote.total_payable,
-        currency="NGN",
-        reference=reference,
-        email=user.email,
-        metadata={"kind": "inspection", "quote_id": quote.id, "inspection_id": inspection.id},
-    )
-    verified = await provider.verify_payment(reference=intent.reference)
-    if verified.status != "captured":
-        raise ConflictError("Payment not completed")
-
-    payment = Payment(
-        kind="inspection",
-        payer_id=user.id,
-        amount=quote.total_payable,
-        status="captured",
-        provider=provider.name,
-        provider_reference=intent.reference,
-        idempotency_key=idempotency_key,
-        inspection_id=inspection.id,
-        property_id=inspection.property_id,
-        fanecto_fee=quote.fanecto_share,
-        inspector_share=quote.inspector_share,
-    )
-    db.add(payment)
-    await db.flush()  # Generate the payment ID before linking the quote and ledger.
-    quote.status = "paid"
-    quote.payment_id = payment.id
-    inspection.status = "awaiting_property_authorization"
-    inspection.chat_unlocked = True
-    inspection.paid_at = datetime.now(timezone.utc)
-    inspection.fee_total = quote.total_payable
-    inspection.property_authorization_status = "pending"
-    inspection.payout_status = "pending"
-    db.add(
-        LedgerEntry(
-            entry_type="inspection_payment_captured",
-            amount=quote.total_payable,
-            payment_id=payment.id,
-            inspection_id=inspection.id,
-            user_id=user.id,
-            note="Held until inspection completed (policy)",
-        )
-    )
-    db.add(
-        InspectionAccessAuthorization(
-            inspection_id=inspection.id,
-            actor_user_id=user.id,
-            actor_role=user.role,
-            status="pending",
-            note="Awaiting landlord or authorized agent",
-        )
-    )
-    await ensure_inspection_conversation(db, inspection=inspection)
-    await db.flush()
-    return payment
-
-
 async def decide_access(
     db: AsyncSession,
     *,
@@ -299,7 +209,7 @@ async def decide_access(
     note: str | None = None,
     suggested_scheduled_at: datetime | None = None,
 ) -> Inspection:
-    inspection = await db.get(Inspection, inspection_id)
+    inspection = await db.get(Inspection, inspection_id, with_for_update=True)
     if not inspection:
         raise NotFoundError("Inspection not found")
     prop = await db.get(Property, inspection.property_id)
@@ -321,6 +231,7 @@ async def decide_access(
         note=note,
         suggested_scheduled_at=suggested_scheduled_at,
     )
+    payment = None
     if decision == "approve":
         auth.status = "approved"
         inspection.property_authorization_status = "approved"
@@ -331,7 +242,8 @@ async def decide_access(
         inspection.status = "access_declined"
         # refund path
         if inspection.paid_at:
-            pay = await db.execute(select(Payment).where(Payment.inspection_id == inspection.id))
+            pay = await db.execute(select(Payment).where(
+                Payment.inspection_id == inspection.id, Payment.status == "captured"))
             payment = pay.scalars().first()
             if payment:
                 db.add(
@@ -344,7 +256,12 @@ async def decide_access(
                     )
                 )
                 inspection.refund_status = "initiated"
-                payment.status = "refunded"
+                if payment.provider == "mock":
+                    payment.status = "refunded"
+                    # Local mock is a simulation; no bank funds exist.
+                else:
+                    payment.status = "refund_pending"
+                inspection.payout_status = "not_applicable"
     elif decision == "suggest_time":
         auth.status = "reschedule_suggested"
         inspection.property_authorization_status = "reschedule_suggested"
@@ -366,7 +283,7 @@ async def decide_access(
         db.add(
             Notification(
                 user_id=inspection.seeker_id,
-                title="Inspection refunded — access declined",
+                title=("Inspection refunded — access declined" if payment and payment.provider == "mock" else "Inspection refund requested — access declined"),
                 body="Property access was declined; your inspection payment is being refunded.",
                 kind="inspection",
                 link="/inspections",
@@ -421,3 +338,4 @@ async def submit_report(
     )
     await db.flush()
     return report
+

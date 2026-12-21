@@ -20,7 +20,7 @@ from app.schemas.inspection import (
     QuoteRespondRequest,
     ReportSubmitRequest,
 )
-from app.services import inspection_service
+from app.services import inspection_service, hosted_collection
 
 router = APIRouter(prefix="/inspections", tags=["inspections"])
 
@@ -108,19 +108,8 @@ async def pay_quote(
     user: User = Depends(require_roles("student", "seeker")),
     idempotency_key: str | None = None,
 ) -> dict:
-    import uuid
-
-    key = idempotency_key or f"client-{user.id}-{quote_id}-{uuid.uuid4()}"
-    payment = await inspection_service.mark_quote_paid_mock(
-        db, user=user, quote_id=quote_id, idempotency_key=key
-    )
-    return {
-        "payment_id": payment.id,
-        "status": payment.status,
-        "amount": payment.amount,
-        "provider": payment.provider,
-        "note": "Mock capture when PAYMENT_PROVIDER is unset. Wire real provider webhooks before production.",
-    }
+    # Idempotency is derived from the quote, never a client-supplied key.
+    return await hosted_collection.inspection_checkout(db, user, quote_id)
 
 
 @router.post("/{inspection_id}/access", response_model=InspectionPublic)
@@ -167,8 +156,12 @@ async def my_inspections(
     elif user.role == "admin":
         pass
     else:
-        # landlords see via property ownership — simplified list empty unless admin/seeker/inspector
-        return []
+        if user.role == "landlord":
+            q = q.join(Property, Property.id == Inspection.property_id).where(Property.owner_user_id == user.id)
+        elif user.role == "agent":
+            q = q.join(Property, Property.id == Inspection.property_id).where(Property.agent_user_id == user.id)
+        else:
+            return []
     result = await db.execute(q.order_by(Inspection.created_at.desc()).limit(100))
     inspections = list(result.scalars().all())
     return [await inspection_public(db, insp) for insp in inspections]
@@ -212,3 +205,4 @@ async def get_inspection(
         raise NotFoundError("Inspection not found")
     await _ensure_can_view(db, inspection, user)
     return await inspection_public(db, inspection)
+

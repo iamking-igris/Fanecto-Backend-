@@ -8,7 +8,6 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user
-from app.core.config import get_settings
 from app.core.exceptions import ConflictError, ForbiddenError, NotFoundError
 from app.database.session import get_db
 from app.models.inspection import Inspection, InspectionReport
@@ -39,8 +38,6 @@ def _work(person):
             Refund.payment_id == Payment.id, Refund.status.not_in(["failed", "cancelled"])
         ).exists(),
     ]
-    if get_settings().environment == "production":
-        paid.append(Payment.provider.not_in(["mock", "paystack_test", "none", ""]))
     if person.role == "inspector":
         return (
             select(Inspection.id, Inspection.completed_at, Inspection.seeker_id, Payment.provider)
@@ -76,15 +73,15 @@ async def profile(user_id: str, response: Response, db: AsyncSession = Depends(g
     ).order_by(Review.created_at.desc()))
     for row in rows:
         key = row.work_id or row.inspection_id
-        if key:
-            reviewed.add(key)
-            if key not in jobs or jobs[key][1] != row.author_id:
-                continue
+        if not key or key not in jobs or jobs[key][1] != row.author_id:
+            continue
+        reviewed.add(key)
         if row.hidden or not 1 <= row.rating <= 5 or row.author_id == person.id:
             continue
         reviews.append(dict(rating=row.rating, comment=row.comment, date=row.created_at,
-                            test=bool(key and jobs[key][2])))
+                            test=jobs[key][2]))
     live = [r["rating"] for r in reviews if not r["test"]]
+    test_ratings = [r["rating"] for r in reviews if r["test"]]
     return {
         "id": person.id, "role": person.role, "display_name": person.display_name,
         "first_name": person.first_name, "last_name": person.last_name,
@@ -94,6 +91,9 @@ async def profile(user_id: str, response: Response, db: AsyncSession = Depends(g
         "identity_verified": person.verification_status == "verified",
         "fanecto_verified": person.fanecto_verified,
         "completed": sum(not test for _, _, test in jobs.values()),
+        "test_completed": sum(test for _, _, test in jobs.values()),
+        "test_review_count": len(test_ratings),
+        "test_rating": round(sum(test_ratings) / len(test_ratings), 1) if test_ratings else None,
         "work": [{"date": date, "test": test} for date, _, test in jobs.values()],
         "review_count": len(live), "rating": round(sum(live) / len(live), 1) if live else None,
         "reviews": reviews,

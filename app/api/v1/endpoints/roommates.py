@@ -10,8 +10,9 @@ from app.api.deps import get_current_user, require_roles
 from app.database.session import get_db
 from app.integrations.storage.factory import stored_object_url
 from app.models.roommate import RoommateConnection
+from app.models.payment import Payment
 from app.models.user import User
-from app.services import roommate_service
+from app.services import roommate_service, hosted_collection
 
 router = APIRouter(prefix="/roommates", tags=["roommates"])
 
@@ -146,6 +147,11 @@ class ConnectionOut(BaseModel):
     # Existing roommate_connections.created_at exposed additively (no schema
     # change) so connection lists can be ordered honestly.
     created_at: datetime
+    checkout_url: str | None = None
+    payment_reference: str | None = None
+    payment_status: str | None = None
+    payment_provider: str | None = None
+    fee: int | None = None
 
     model_config = {"from_attributes": True}
 
@@ -222,7 +228,14 @@ async def connect(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(require_roles("student", "seeker")),
 ):
-    return await roommate_service.request_connection(db, user=user, listing_id=listing_id)
+    connection, payment = await hosted_collection.roommate_checkout(db, user, listing_id)
+    result = ConnectionOut.model_validate(connection)
+    result.checkout_url = payment.get("checkout_url")
+    result.payment_reference = payment.get("reference")
+    result.payment_status = payment.get("status")
+    result.payment_provider = payment.get("provider")
+    result.fee = payment.get("amount")
+    return result
 
 
 @router.post("/connections/{connection_id}/decide", response_model=ConnectionOut)
@@ -232,9 +245,15 @@ async def decide(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    return await roommate_service.decide_connection(
+    connection = await roommate_service.decide_connection(
         db, user=user, connection_id=connection_id, accept=body.accept
     )
+    result = ConnectionOut.model_validate(connection)
+    payment = await db.get(Payment, connection.payment_id) if connection.payment_id else None
+    if payment:
+        result.fee = payment.amount
+        result.payment_provider = payment.provider
+    return result
 
 
 @router.get("/connections", response_model=list[ConnectionOut])
@@ -244,12 +263,22 @@ async def my_connections(
 ):
     """Connections where the caller is seeker or listing owner (own rows only)."""
     result = await db.execute(
-        select(RoommateConnection)
+        select(RoommateConnection, Payment)
+        .outerjoin(Payment, Payment.id == RoommateConnection.payment_id)
         .where(
             (RoommateConnection.seeker_id == user.id)
-            | (RoommateConnection.creator_id == user.id)
+            | ((RoommateConnection.creator_id == user.id) & RoommateConnection.paid.is_(True))
         )
         .order_by(RoommateConnection.created_at.desc())
         .limit(100)
     )
-    return list(result.scalars().all())
+    rows = []
+    for connection, payment in result.all():
+        row = ConnectionOut.model_validate(connection)
+        if payment:
+            row.fee = payment.amount
+            row.payment_provider = payment.provider
+            row.payment_status = payment.status
+        rows.append(row)
+    return rows
+
