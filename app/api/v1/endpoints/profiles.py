@@ -15,6 +15,7 @@ from app.models.inspection import Inspection, InspectionReport
 from app.models.payment import Payment, Refund
 from app.models.platform import Review
 from app.models.user import User
+from app.schemas.availability import availability_for
 from app.services.messaging_service import _participant_avatar
 
 router = APIRouter(prefix="/profiles", tags=["profiles"])
@@ -59,6 +60,32 @@ def _work(person):
     )
 
 
+@router.get("/inspectors")
+async def inspectors_directory(response: Response, db: AsyncSession = Depends(get_db),
+                               viewer: User = Depends(get_current_user)):
+    """Only public provider data; no email, phone, bank or identity documents."""
+    response.headers["Cache-Control"] = "private, no-store"
+    if viewer.role not in {"student", "seeker", "admin"}:
+        raise ForbiddenError("Only apartment seekers can browse inspectors")
+    people = (await db.scalars(select(User).where(
+        User.role == "inspector", User.account_status == "active",
+    ).order_by(User.display_name, User.id))).all()
+    result = []
+    for person in people:
+        config = availability_for(person)
+        if person.inspector_weekly_schedule is not None and config.status != "open":
+            continue
+        # Reuse the public profile's verified job/review rules. No private fields.
+        info = await profile(person.id, response, db, viewer)
+        result.append({key: info[key] for key in (
+            "id", "display_name", "first_name", "last_name", "avatar_url",
+            "area", "city", "bio", "created_at", "identity_verified",
+            "fanecto_verified", "completed", "rating", "review_count",
+            "availability_status", "service_areas", "inspector_fee_min", "inspector_fee_max",
+        )})
+    return result
+
+
 @router.get("/{user_id}")
 async def profile(user_id: str, response: Response, db: AsyncSession = Depends(get_db),
                   viewer: User = Depends(get_current_user)):
@@ -84,7 +111,12 @@ async def profile(user_id: str, response: Response, db: AsyncSession = Depends(g
     include_tests = include_test_history()
     live = [r["rating"] for r in reviews if include_tests or not r["test"]]
     test_ratings = [r["rating"] for r in reviews if r["test"]]
+    config = availability_for(person) if person.role == "inspector" else None
     return {
+        "availability_status": config.status if config else None,
+        "service_areas": config.service_areas if config else [],
+        "inspector_fee_min": person.inspector_fee_min if config else None,
+        "inspector_fee_max": person.inspector_fee_max if config else None,
         "id": person.id, "role": person.role, "display_name": person.display_name,
         "first_name": person.first_name, "last_name": person.last_name,
         "avatar_url": _participant_avatar(person.id, person.avatar_object_key),

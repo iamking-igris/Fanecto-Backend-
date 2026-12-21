@@ -48,7 +48,7 @@ async def start_inspection_inquiry(
         raise NotFoundError("Property not available")
 
     inspector = await db.get(User, inspector_id)
-    if not inspector or inspector.role != Role.INSPECTOR.value:
+    if not inspector or inspector.role != Role.INSPECTOR.value or inspector.account_status != "active":
         raise NotFoundError("Inspector not found")
     if not inspector.inspector_activated and user.role != "admin":
         # Allow inactive in early phases only if product later tightens — still record for ops
@@ -64,6 +64,11 @@ async def start_inspection_inquiry(
     for ins in existing.scalars().all():
         if ins.status not in OPEN_INSPECTION_BLOCK:
             return ins
+
+    # Existing conversations/bookings remain accessible after pausing. Legacy
+    # inspectors without a saved schedule may continue during rollout.
+    if inspector.inspector_weekly_schedule is not None and inspector.availability_status != "open":
+        raise ConflictError("Inspector is not accepting new requests")
 
     inspection = Inspection(
         property_id=property_id,
@@ -302,17 +307,17 @@ async def submit_report(
 ) -> InspectionReport:
     import json
 
-    inspection = await db.get(Inspection, inspection_id)
+    inspection = await db.get(Inspection, inspection_id, with_for_update=True)
     if not inspection:
         raise NotFoundError("Inspection not found")
     if not can_act_on_inspection_as_inspector(role=user.role, inspector_id=inspection.inspector_id, user_id=user.id):
         raise ForbiddenError("Only the assigned inspector can submit a report")
-    if inspection.property_authorization_status != "approved" and inspection.status not in {
+    if not inspection.paid_at or inspection.property_authorization_status != "approved" or inspection.status not in {
         "confirmed",
         "scheduled",
         "in_progress",
     }:
-        raise ConflictError("Property access not approved")
+        raise ConflictError("A paid, authorized inspection is required before submitting a report")
     existing = await db.execute(select(InspectionReport).where(InspectionReport.inspection_id == inspection_id))
     if existing.scalar_one_or_none():
         raise ConflictError("Report already submitted")

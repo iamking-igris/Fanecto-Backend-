@@ -5,6 +5,7 @@ from datetime import datetime
 from pydantic import BaseModel, EmailStr, Field, field_validator, model_validator
 
 from app.integrations.storage.factory import stored_object_url
+from app.schemas.availability import AvailabilityPublic, availability_for
 
 
 def _avatar_url(object_key: str | None) -> str | None:
@@ -103,6 +104,7 @@ class UserPublic(BaseModel):
     city: str | None = None
     avatar_url: str | None = None
     inspector_activated: bool = False
+    inspector_availability: AvailabilityPublic | None = None
     inspector_fee_min: int | None = None
     inspector_fee_max: int | None = None
     identity_document_label: str | None = None
@@ -141,6 +143,8 @@ class UserPublic(BaseModel):
             for name in cls.model_fields
             if name not in computed and hasattr(data, name)
         }
+        if getattr(data, "role", None) == "inspector":
+            payload["inspector_availability"] = availability_for(data)
         payload["avatar_url"] = _avatar_url(getattr(data, "avatar_object_key", None))
         document_key = getattr(data, "identity_document_object_key", None)
         payload["identity_document_on_file"] = bool(document_key)

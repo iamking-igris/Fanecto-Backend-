@@ -1,17 +1,21 @@
 import json
+from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user, require_roles
-from app.core.exceptions import ForbiddenError, NotFoundError
+from app.core.exceptions import ConflictError, ForbiddenError, NotFoundError
 from app.core.permissions import can_manage_property
 from app.database.session import get_db
 from app.models.inspection import Inspection, InspectionQuote, InspectionReport
 from app.models.property import Property, PropertyImage
+from app.models.platform import Notification
 from app.integrations.storage.factory import stored_object_url
 from app.models.user import User
+from app.schemas.auth import UserPublic
+from app.schemas.availability import AvailabilityUpdate
 from app.schemas.inspection import (
     AccessDecisionRequest,
     InspectionPublic,
@@ -110,6 +114,62 @@ async def _ensure_can_view(db: AsyncSession, inspection: Inspection, user: User)
             allowed = True
     if not allowed:
         raise ForbiddenError("Not allowed to view this inspection")
+
+
+@router.put("/availability", response_model=UserPublic)
+async def save_availability(
+    body: AvailabilityUpdate,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(require_roles("inspector")),
+) -> UserPublic:
+    owner = await db.get(User, user.id, with_for_update=True)
+    if not owner or owner.role != "inspector" or owner.account_status != "active":
+        raise ForbiddenError("Only active inspectors can change their availability")
+    owner.inspector_weekly_schedule = body.model_dump()["week"]
+    owner.inspector_service_areas = json.dumps(body.service_areas)
+    owner.availability_status = body.status
+    owner.inspector_availability_updated_at = datetime.now(timezone.utc)
+    await db.flush()
+    return UserPublic.model_validate(owner)
+
+
+@router.post("/{inspection_id}/decline", response_model=InspectionPublic)
+async def decline_inquiry(inspection_id: str, db: AsyncSession = Depends(get_db),
+                          user: User = Depends(require_roles("inspector"))):
+    job = await db.get(Inspection, inspection_id, with_for_update=True)
+    if not job:
+        raise NotFoundError("Inspection not found")
+    if user.role != "inspector" or job.inspector_id != user.id:
+        raise ForbiddenError("Only the assigned inspector can decline this request")
+    if job.status == "declined":
+        return await inspection_public(db, job)
+    if job.status != "requested" or job.paid_at:
+        raise ConflictError("Only unquoted requests can be declined here")
+    quote = await db.scalar(select(InspectionQuote.id).where(InspectionQuote.inspection_id == job.id).limit(1))
+    if quote:
+        raise ConflictError("A quote already exists for this request")
+    job.status = "declined"
+    job.cancelled_at = datetime.now(timezone.utc)
+    db.add(Notification(user_id=job.seeker_id, title="Inspection request declined",
+                        body="The inspector cannot take this request. You can choose another inspector.",
+                        kind="inspection", link="/inspections"))
+    await db.flush()
+    return await inspection_public(db, job)
+
+
+@router.post("/{inspection_id}/start", response_model=InspectionPublic)
+async def start_visit(inspection_id: str, db: AsyncSession = Depends(get_db),
+                      user: User = Depends(require_roles("inspector"))):
+    job = await db.get(Inspection, inspection_id, with_for_update=True)
+    if not job:
+        raise NotFoundError("Inspection not found")
+    if user.role != "inspector" or job.inspector_id != user.id:
+        raise ForbiddenError("Only the assigned inspector can start this visit")
+    if not job.paid_at or job.property_authorization_status != "approved" or job.status not in {"confirmed", "scheduled", "in_progress"}:
+        raise ConflictError("The inspection must be paid and property access approved")
+    job.status = "in_progress"
+    await db.flush()
+    return await inspection_public(db, job)
 
 
 @router.post("/requests", response_model=InspectionPublic)

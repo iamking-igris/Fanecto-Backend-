@@ -3,7 +3,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, func
+from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, JSON, String, Text, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database.base import Base
@@ -38,6 +38,8 @@ class User(Base):
     # Inspector profile (optional)
     inspector_bio: Mapped[str | None] = mapped_column(Text, nullable=True)
     inspector_service_areas: Mapped[str | None] = mapped_column(Text, nullable=True)  # JSON string
+    inspector_weekly_schedule: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    inspector_availability_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     inspector_fee_min: Mapped[int | None] = mapped_column(Integer, nullable=True)
     inspector_fee_max: Mapped[int | None] = mapped_column(Integer, nullable=True)
     inspector_activated: Mapped[bool] = mapped_column(Boolean, default=False)
