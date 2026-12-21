@@ -1,4 +1,5 @@
 """Administratively approved Paystack payouts, isolated by environment."""
+import asyncio
 import logging
 import hashlib
 import hmac
@@ -123,36 +124,86 @@ def admin(user=Depends(get_current_user)):
 logger = logging.getLogger(__name__)
 
 
+# Bank account resolution can be slow during banking partner degradation.
+# Retry only this read-only request (never a POST, recipient creation or transfer).
+RESOLVE_ATTEMPTS = 2
+RESOLVE_TIMEOUT = 15.0
+RESOLVE_RETRY_TIMEOUT = 25.0
+RESOLVE_BACKOFF = 0.75
+TRANSIENT_STATUSES = {408, 500, 502, 503, 504}
+
+
 async def pay(path, payload=None, params=None):
     secret = key()
-    # Log only the operation and upstream status, never account numbers, names,
-    # passwords, response bodies, recipient codes, secrets, or full URLs.
-    operation = path.split("/")[0]
-    if path == "bank/resolve":
-        operation = "bank/resolve"
-    status = None
-    try:
-        async with httpx.AsyncClient(timeout=8) as client:
-            r = await client.request("POST" if payload else "GET", "https://api.paystack.co/" + path,
-                                     headers={"Authorization": "Bearer " + secret}, json=payload, params=params)
-            status = r.status_code
-            result = r.json()
-            if r.is_success and isinstance(result, dict) and result.get("status") is True and result.get("data") is not None:
-                return result
-    except (httpx.HTTPError, ValueError):
-        pass
-    logger.warning("Paystack payout operation=%s upstream_status=%s", operation, status)
+    resolving = path == "bank/resolve" and payload is None
+    operation = "bank/resolve" if resolving else path.split("/")[0]
+    attempts = RESOLVE_ATTEMPTS if resolving else 1
+    status, failure = None, "unknown"
+    for attempt in range(1, attempts + 1):
+        timeout = (RESOLVE_TIMEOUT if attempt == 1 else RESOLVE_RETRY_TIMEOUT) if resolving else (15.0 if path == "transferrecipient" else 8.0)
+        status, failure = None, "transport"
+        started = time.monotonic()
+        try:
+            # A wall-clock deadline also bounds slow responses that continuously
+            # deliver small chunks (HTTPX timeouts alone are per operation).
+            async with asyncio.timeout(timeout):
+                async with httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=5.0)) as client:
+                    r = await client.request(
+                        "POST" if payload is not None else "GET",
+                        "https://api.paystack.co/" + path,
+                        headers={"Authorization": "Bearer " + secret, "Accept": "application/json"},
+                        json=payload, params=params,
+                    )
+                    status = r.status_code
+                    failure = "http_error" if not r.is_success else "invalid_json"
+                    try:
+                        result = r.json()
+                    except ValueError:
+                        result = None
+                    if isinstance(result, dict) and r.is_success:
+                        if result.get("status") is True and result.get("data") is not None:
+                            return result
+                        failure = "provider_rejected" if result.get("status") is False else "invalid_response"
+        except (TimeoutError, httpx.TimeoutException):
+            failure = "timeout"
+        except (httpx.NetworkError, httpx.RemoteProtocolError):
+            failure = "network"
+        except httpx.HTTPError:
+            failure = "transport"
+
+        # Fixed categories only: no account numbers, names, raw messages,
+        # URLs, API secrets, or response bodies.
+        logger.warning(
+            "Paystack payout operation=%s upstream_status=%s failure=%s attempt=%s elapsed_ms=%s",
+            operation, status, failure, attempt, int((time.monotonic() - started) * 1000),
+        )
+        transient = status in TRANSIENT_STATUSES or (status is None and failure in {"timeout", "network"})
+        if resolving and transient and attempt < attempts:
+            await asyncio.sleep(RESOLVE_BACKOFF)
+            continue
+        break
+
     if status in (401, 403):
         raise HTTPException(503, "Paystack rejected the payout credentials or permissions. Contact Fanecto support.")
-    if path == "bank/resolve" and status in (400, 404, 422):
+    if status == 429:
+        raise HTTPException(429, "Paystack is temporarily rate limiting requests. Wait a few minutes before retrying.")
+    if resolving and status in (400, 404, 422):
         message = "Paystack could not verify this bank account. Check the bank and account number."
         if payout_mode() == "test":
             message += " For test mode, use Zenith Bank (057), 1000000001."
         raise HTTPException(422, message)
     if path == "bank":
         raise HTTPException(502, "Paystack bank directory is unavailable. Retry shortly.")
-    if path == "bank/resolve":
-        raise HTTPException(502, "Paystack account verification is unavailable. Retry shortly.")
+    if resolving:
+        # A small, explicit code is safe for the frontend to interpret without
+        # exposing Paystack's arbitrary response body.
+        if failure == "timeout" or status in (408, 504):
+            raise HTTPException(504, {"code": "payout_resolve_timeout"})
+        if status in TRANSIENT_STATUSES:
+            raise HTTPException(502, {"code": "payout_resolve_upstream"})
+        if failure in {"network", "transport"}:
+            raise HTTPException(502, {"code": "payout_resolve_network"})
+        raise HTTPException(502, {"code": "payout_resolve_response"})
     if path == "transferrecipient":
         raise HTTPException(502, "Paystack could not create the payout recipient. No payout account was changed. Retry shortly.")
     raise HTTPException(502, "Paystack could not confirm this request. Check the details and retry.")
@@ -214,7 +265,11 @@ async def lookup(user, details):
     data = (await pay("bank/resolve", params={"bank_code": details.bank, "account_number": details.number}))["data"]
     name = data.get("account_name") if isinstance(data, dict) else None
     name = name.strip() if isinstance(name, str) else ""
-    if not name or len(name) > 200 or data.get("account_number") != details.number:
+    if not isinstance(data, dict) or not name or len(name) > 200:
+        logger.warning("Paystack payout operation=bank/resolve failure=invalid_account_payload")
+        raise HTTPException(502, {"code": "payout_resolve_response"})
+    if data.get("account_number") != details.number:
+        logger.warning("Paystack payout operation=bank/resolve failure=account_mismatch")
         raise HTTPException(422, "Account not resolved.")
     return bank, name
 
