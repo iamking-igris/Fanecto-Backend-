@@ -79,7 +79,10 @@ async def test_worker_recovers_rent_inspection_and_roommate_without_browser(monk
             await rent_service.pay_rent_request(db, user=student, request_id=req.id)
             rent_ref = req.checkout_reference
             await db.commit()
-            connection, payment = await hosted_collection.roommate_checkout(db, student, listing.id)
+            from app.services.roommate_service import request_connection, decide_connection
+            connection = await request_connection(db, student, listing.id)
+            await decide_connection(db, user=owner, connection_id=connection.id, accept=True)
+            connection, payment = await hosted_collection.roommate_checkout(db, student, connection.id)
             room_ref, connection_id = payment["reference"], connection.id
             await db.commit()
             inspection_payment = await hosted_collection.inspection_checkout(db, student, quote.id)
@@ -102,7 +105,7 @@ async def test_worker_recovers_rent_inspection_and_roommate_without_browser(monk
             assert (await db.get(Rent, "rental")).status == "paid"
             assert (await db.get(Property, "home")).available_units == 0
             c = await db.get(RoommateConnection, connection_id)
-            assert c.paid and c.status == "pending" and not c.chat_unlocked
+            assert c.paid and c.status == "accepted" and c.chat_unlocked
             job = await db.get(Inspection, "job")
             assert job.paid_at and job.chat_unlocked and job.status == "awaiting_property_authorization"
             assert await db.scalar(select(func.count()).select_from(Payment)) == 3

@@ -6,10 +6,11 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import get_settings
 from app.api.deps import get_current_user, require_roles
 from app.database.session import get_db
 from app.integrations.storage.factory import stored_object_url
-from app.models.roommate import RoommateConnection
+from app.models.roommate import RoommateConnection, RoommateListing
 from app.models.payment import Payment
 from app.models.user import User
 from app.services import roommate_service, hosted_collection
@@ -129,6 +130,8 @@ class ListingOut(BaseModel):
     level: str | None = None
     images: list[str] | None = None
     created_at: datetime
+    availability_confirmed_at: datetime
+    availability_reminded_at: datetime | None = None
     display_name: str | None = None
     creator_avatar_url: str | None = None
 
@@ -147,6 +150,9 @@ class ConnectionOut(BaseModel):
     # Existing roommate_connections.created_at exposed additively (no schema
     # change) so connection lists can be ordered honestly.
     created_at: datetime
+    expires_at: datetime | None = None
+    listing_title: str | None = None
+    seeker_name: str | None = None
     checkout_url: str | None = None
     payment_reference: str | None = None
     payment_status: str | None = None
@@ -228,7 +234,19 @@ async def connect(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(require_roles("student", "seeker")),
 ):
-    connection, payment = await hosted_collection.roommate_checkout(db, user, listing_id)
+    connection = await roommate_service.request_connection(db, user, listing_id)
+    result = ConnectionOut.model_validate(connection)
+    result.fee = get_settings().roommate_connection_fee_ngn
+    return result
+
+
+@router.post("/connections/{connection_id}/pay", response_model=ConnectionOut)
+async def pay_connection(
+    connection_id: str,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(require_roles("student", "seeker")),
+):
+    connection, payment = await hosted_collection.roommate_checkout(db, user, connection_id)
     result = ConnectionOut.model_validate(connection)
     result.checkout_url = payment.get("checkout_url")
     result.payment_reference = payment.get("reference")
@@ -262,19 +280,25 @@ async def my_connections(
     user: User = Depends(get_current_user),
 ):
     """Connections where the caller is seeker or listing owner (own rows only)."""
+    await roommate_service.maintain_availability(db)
     result = await db.execute(
-        select(RoommateConnection, Payment)
+        select(RoommateConnection, Payment, RoommateListing.title, User.display_name)
         .outerjoin(Payment, Payment.id == RoommateConnection.payment_id)
+        .outerjoin(RoommateListing, RoommateListing.id == RoommateConnection.listing_id)
+        .outerjoin(User, User.id == RoommateConnection.seeker_id)
         .where(
             (RoommateConnection.seeker_id == user.id)
-            | ((RoommateConnection.creator_id == user.id) & RoommateConnection.paid.is_(True))
+            | (RoommateConnection.creator_id == user.id)
         )
         .order_by(RoommateConnection.created_at.desc())
         .limit(100)
     )
     rows = []
-    for connection, payment in result.all():
+    for connection, payment, title, seeker_name in result.all():
         row = ConnectionOut.model_validate(connection)
+        row.listing_title = title
+        row.seeker_name = seeker_name
+        row.fee = get_settings().roommate_connection_fee_ngn
         if payment:
             row.fee = payment.amount
             row.payment_provider = payment.provider
