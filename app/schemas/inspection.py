@@ -24,6 +24,15 @@ class QuoteRespondRequest(BaseModel):
     action: str = Field(description="accept|decline")
 
 
+class InspectionPropertySummary(BaseModel):
+    id: str
+    title: str
+    area: str
+    city: str
+    cover_url: str | None = None
+    listing_available: bool
+
+
 class InspectionPublic(BaseModel):
     client_rating: int | None = None
     id: str
@@ -42,6 +51,9 @@ class InspectionPublic(BaseModel):
     refund_status: str | None = None
     conversation_id: str | None = None
     latest_quote: "QuotePublic | None" = None
+    property_summary: InspectionPropertySummary | None = None
+    seeker_name: str | None = None
+    inspector_name: str | None = None
 
     model_config = {"from_attributes": True}
 
@@ -77,3 +89,4 @@ class AccessDecisionRequest(BaseModel):
 
 class ReportSubmitRequest(BaseModel):
     body: dict
+
