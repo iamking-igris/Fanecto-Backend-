@@ -25,7 +25,7 @@ def test_credit_both_parties_and_only_actual_customer_reviews(client):
     _publish(client, landlord, prop)
     assert get(owner)["work"] == []
     payment = _rent_and_pay(client, landlord, token, student, prop).json()["payment_id"]
-    assert get(owner)["completed"] == 0  # a mock cannot inflate real totals
+    assert get(owner)["completed"] == 1  # local mock totals mirror the real product during testing
     sql("UPDATE payments SET provider='test-real-provider' WHERE id=?", payment)
     sql("UPDATE properties SET agent_user_id=NULL WHERE id=?", prop)
     for uid in (owner, agent):
@@ -68,3 +68,4 @@ def test_inspector_needs_paid_report(client):
     assert result["rating"] == 4 and result["completed"] == result["review_count"] == 1
     assert client.get(base, headers=header).json()["client_rating"] == 4
     assert client.post(path + "/reviews", headers=header, json=body).status_code == 409
+

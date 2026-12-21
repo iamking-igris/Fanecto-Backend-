@@ -1,6 +1,7 @@
 """Hosted Paystack checkout for all collection flows. No keys or payment credentials go to the SPA."""
 import hashlib
 import hmac
+import ipaddress
 import time
 from urllib.parse import urlsplit
 
@@ -22,6 +23,29 @@ def mode():
     if name == "paystack_live" and s.is_production and s.payment_secret_key.startswith("sk_live_") and s.frontend_url.startswith("https://"):
         return "paystack"
     return "disabled"
+
+
+def return_url():
+    """Use the configured public frontend, never a hosted API's localhost default."""
+    s = get_settings()
+    origin = urlsplit(s.frontend_url.strip())
+    host = origin.hostname or ""
+    local = host == "localhost" or host.endswith((".localhost", ".local"))
+    try:
+        local = local or not ipaddress.ip_address(host).is_global
+    except ValueError:
+        pass
+    if origin.scheme == "https" and host and not local and not origin.username and not origin.password:
+        return f"https://{origin.netloc}/payments"
+    if (s.environment == "development" and s.database_url.startswith("sqlite")
+            and local and origin.scheme in ("http", "https") and not origin.username and not origin.password):
+        return f"{origin.scheme}://{origin.netloc}/payments"
+    return "https://fanecto.vercel.app/payments"
+
+
+def include_test_history():
+    """Only the presentation layer combines test records during testing."""
+    return mode() in ("mock", "paystack_test")
 
 
 async def _call(path, payload=None):
@@ -46,7 +70,7 @@ async def _call(path, payload=None):
 async def initialize(reference, amount, email):
     result = await _call("initialize", {
         "amount": amount * 100, "currency": "NGN", "email": email, "reference": reference,
-        "callback_url": get_settings().frontend_url.rstrip("/") + "/payments",
+        "callback_url": return_url(),
     })
     url = result.get("authorization_url", "")
     if result.get("reference") != reference or urlsplit(url).netloc != "checkout.paystack.com" or not url.startswith("https://"):

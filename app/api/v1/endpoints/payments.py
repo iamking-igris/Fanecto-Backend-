@@ -131,7 +131,8 @@ async def verify_rent(reference: str, db: AsyncSession = Depends(get_db),
 @router.get("/config")
 async def payment_config(user: User = Depends(get_current_user)):
     return {"mode": rental_checkout.mode(),
-            "roommate_connection_fee": get_settings().roommate_connection_fee_ngn}
+            "roommate_connection_fee": get_settings().roommate_connection_fee_ngn,
+            "include_test_history": rental_checkout.include_test_history()}
 
 
 @router.post("/checkout/{reference}/verify")

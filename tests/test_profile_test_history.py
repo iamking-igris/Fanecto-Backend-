@@ -11,7 +11,9 @@ from app.models.user import User
 
 
 @pytest.mark.asyncio
-async def test_test_history_separate_and_same_for_owner_and_student():
+@pytest.mark.parametrize("include_tests", [True, False])
+async def test_history_display_depends_on_mode_and_is_same_for_owner_and_student(monkeypatch, include_tests):
+    monkeypatch.setattr("app.api.v1.endpoints.profiles.include_test_history", lambda: include_tests)
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     try:
         async with engine.begin() as conn:
@@ -38,7 +40,8 @@ async def test_test_history_separate_and_same_for_owner_and_student():
                 own = await profile(person.id, Response(), db, person)
                 public = await profile(person.id, Response(), db, student)
                 for result in (own, public):
-                    assert (result["completed"], result["review_count"], result["rating"]) == (1, 1, 5)
+                    assert result["include_test_history"] is include_tests
+                    assert (result["completed"], result["review_count"], result["rating"]) == ((3, 3, 2.3) if include_tests else (1, 1, 5))
                     assert (result["test_completed"], result["test_review_count"], result["test_rating"]) == (2, 2, 1)
                     assert len(result["work"]) == len(result["reviews"]) == 3
                     assert sum(item["test"] for item in result["work"]) == 2

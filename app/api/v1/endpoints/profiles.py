@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps import get_current_user
 from app.core.exceptions import ConflictError, ForbiddenError, NotFoundError
 from app.database.session import get_db
+from app.integrations.payments.rental_checkout import include_test_history
 from app.models.inspection import Inspection, InspectionReport
 from app.models.payment import Payment, Refund
 from app.models.platform import Review
@@ -80,7 +81,8 @@ async def profile(user_id: str, response: Response, db: AsyncSession = Depends(g
             continue
         reviews.append(dict(rating=row.rating, comment=row.comment, date=row.created_at,
                             test=jobs[key][2]))
-    live = [r["rating"] for r in reviews if not r["test"]]
+    include_tests = include_test_history()
+    live = [r["rating"] for r in reviews if include_tests or not r["test"]]
     test_ratings = [r["rating"] for r in reviews if r["test"]]
     return {
         "id": person.id, "role": person.role, "display_name": person.display_name,
@@ -90,7 +92,8 @@ async def profile(user_id: str, response: Response, db: AsyncSession = Depends(g
         "school": person.school, "campus": person.campus, "created_at": person.created_at,
         "identity_verified": person.verification_status == "verified",
         "fanecto_verified": person.fanecto_verified,
-        "completed": sum(not test for _, _, test in jobs.values()),
+        "include_test_history": include_tests,
+        "completed": sum(include_tests or not test for _, _, test in jobs.values()),
         "test_completed": sum(test for _, _, test in jobs.values()),
         "test_review_count": len(test_ratings),
         "test_rating": round(sum(test_ratings) / len(test_ratings), 1) if test_ratings else None,
@@ -102,6 +105,7 @@ async def profile(user_id: str, response: Response, db: AsyncSession = Depends(g
             {"id": key, "date": date, "test": test}
             for key, (date, payer, test) in jobs.items()
             if payer == viewer.id and key not in reviewed and viewer.role in {"student", "seeker"}
+            and (include_tests or not test)
         ],
     }
 
@@ -141,3 +145,4 @@ async def review(user_id: str, body: Feedback, db: AsyncSession = Depends(get_db
     except IntegrityError as exc:
         raise ConflictError("Already reviewed") from exc
     return {"rating": body.rating}
+
