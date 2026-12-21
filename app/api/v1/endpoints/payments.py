@@ -76,7 +76,7 @@ def view(req, user, provider=None, payment_status=None):
     if user.id != req.to_user_id and not req.payment_id:
         data.checkout_reference = None
     data.checkout_mode = rental_checkout.mode()
-    data.test = provider in ("mock", "paystack_test")
+    data.test = bool(req.payment_id and provider in (None, "", "mock", "paystack_test", "none"))
     if user.id == req.from_user_id:
         data.fanecto_fee = req.fanecto_fee
         data.net_rent = req.annual_rent - req.fanecto_fee if req.months and added == 0 else req.annual_rent

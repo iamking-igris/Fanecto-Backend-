@@ -1,4 +1,5 @@
-from contextlib import asynccontextmanager
+import asyncio
+from contextlib import asynccontextmanager, suppress
 import logging
 
 from fastapi import FastAPI
@@ -13,6 +14,7 @@ from app.core.exceptions import FanectoError, fanecto_error_handler
 from app.core.logging import setup_logging
 from app.database.base import Base
 from app.database.session import get_engine
+from app.services.rent_cleanup import cleanup_loop
 import app.models  # noqa: F401
 
 logger = logging.getLogger(__name__)
@@ -26,8 +28,14 @@ async def lifespan(_: FastAPI):
     if settings.database_url.startswith("sqlite"):
         async with engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
-    yield
-    await engine.dispose()
+    cleanup = asyncio.create_task(cleanup_loop())
+    try:
+        yield
+    finally:
+        cleanup.cancel()
+        with suppress(asyncio.CancelledError):
+            await cleanup
+        await engine.dispose()
 
 
 def create_app() -> FastAPI:
