@@ -257,6 +257,7 @@ async def mark_quote_paid_mock(
         inspector_share=quote.inspector_share,
     )
     db.add(payment)
+    await db.flush()  # Generate the payment ID before linking the quote and ledger.
     quote.status = "paid"
     quote.payment_id = payment.id
     inspection.status = "awaiting_property_authorization"

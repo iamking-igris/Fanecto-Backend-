@@ -42,6 +42,7 @@ class Settings(BaseSettings):
     chat_media_screening_enabled: bool = False
     chat_whisper_path: str = ""
     rent_checkout: Literal["auto", "disabled", "mock", "paystack_test", "paystack_live"] = "auto"
+    payout_test_enabled: bool = False
     payment_provider: str = ""
     payment_secret_key: str = ""
     payment_public_key: str = ""

@@ -7,6 +7,7 @@ from app.api.v1.endpoints import (
     messages,
     notifications,
     payments,
+    payouts,
     properties,
     profiles,
     roommates,
@@ -32,3 +33,5 @@ api_router.include_router(uploads.files_router)
 api_router.include_router(webhooks.router)
 
 api_router.include_router(safety.router)
+
+api_router.include_router(payouts.router)
