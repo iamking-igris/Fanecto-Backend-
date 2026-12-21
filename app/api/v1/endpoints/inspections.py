@@ -1,7 +1,7 @@
 import json
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Response
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -27,6 +27,7 @@ from app.schemas.inspection import (
     ReportSubmitRequest,
 )
 from app.services import inspection_service, hosted_collection
+from app.services.inspection_media import render_report_media
 
 router = APIRouter(prefix="/inspections", tags=["inspections"])
 
@@ -286,6 +287,7 @@ async def get_report(
     inspection_id: str,
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
+    response: Response = None,
 ) -> dict:
     inspection = await db.get(Inspection, inspection_id)
     if not inspection:
@@ -297,10 +299,12 @@ async def get_report(
     report = result.scalar_one_or_none()
     if not report:
         raise NotFoundError("Report not found")
+    if response is not None:
+        response.headers["Cache-Control"] = "private, no-store"
     return {
         "report_id": report.id,
         "inspection_id": inspection_id,
-        "body": json.loads(report.body_json),
+        "body": await render_report_media(json.loads(report.body_json), inspection.inspector_id),
         "submitted_at": report.submitted_at.isoformat(),
         "status": "ready",
     }
@@ -317,5 +321,6 @@ async def get_inspection(
         raise NotFoundError("Inspection not found")
     await _ensure_can_view(db, inspection, user)
     return await inspection_public(db, inspection)
+
 
 
