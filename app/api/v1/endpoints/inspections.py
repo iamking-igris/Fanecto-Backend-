@@ -1,7 +1,7 @@
 import json
 
 from fastapi import APIRouter, Depends
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user, require_roles
@@ -9,11 +9,13 @@ from app.core.exceptions import ForbiddenError, NotFoundError
 from app.core.permissions import can_manage_property
 from app.database.session import get_db
 from app.models.inspection import Inspection, InspectionQuote, InspectionReport
-from app.models.property import Property
+from app.models.property import Property, PropertyImage
+from app.integrations.storage.factory import stored_object_url
 from app.models.user import User
 from app.schemas.inspection import (
     AccessDecisionRequest,
     InspectionPublic,
+    InspectionPropertySummary,
     InspectionQuoteCreate,
     InspectionRequestCreate,
     QuotePublic,
@@ -25,19 +27,69 @@ from app.services import inspection_service, hosted_collection
 router = APIRouter(prefix="/inspections", tags=["inspections"])
 
 
+async def inspection_public_many(
+    db: AsyncSession, inspections: list[Inspection]
+) -> list[InspectionPublic]:
+    """Attach role-scoped job context without exposing private property or user fields.
+
+    Lookups are batched so the jobs list does not issue queries per inspection.
+    The callers must select/authorize inspections before invoking this serializer.
+    """
+    if not inspections:
+        return []
+    property_ids = {insp.property_id for insp in inspections}
+    user_ids = {uid for insp in inspections for uid in (insp.seeker_id, insp.inspector_id)}
+    properties = {
+        prop.id: prop for prop in (await db.scalars(
+            select(Property).where(Property.id.in_(property_ids))
+        )).all()
+    }
+    names = dict((await db.execute(
+        select(User.id, User.display_name).where(User.id.in_(user_ids))
+    )).all())
+    cover_rows = (await db.execute(
+        select(PropertyImage.property_id, PropertyImage.object_key)
+        .where(PropertyImage.property_id.in_(property_ids))
+        .order_by(PropertyImage.is_cover.desc(), PropertyImage.sort_order, PropertyImage.id)
+    )).all()
+    covers: dict[str, str] = {}
+    for property_id, object_key in cover_rows:
+        covers.setdefault(property_id, object_key)
+
+    ranked = select(
+        InspectionQuote.id,
+        func.row_number().over(
+            partition_by=InspectionQuote.inspection_id,
+            order_by=(InspectionQuote.version.desc(), InspectionQuote.created_at.desc(), InspectionQuote.id.desc()),
+        ).label("rank"),
+    ).where(InspectionQuote.inspection_id.in_([insp.id for insp in inspections])).subquery()
+    quotes = {
+        quote.inspection_id: quote for quote in (await db.scalars(
+            select(InspectionQuote).join(ranked, ranked.c.id == InspectionQuote.id)
+            .where(ranked.c.rank == 1)
+        )).all()
+    }
+    result = []
+    for insp in inspections:
+        pub = InspectionPublic.model_validate(insp)
+        quote = quotes.get(insp.id)
+        pub.latest_quote = QuotePublic.model_validate(quote) if quote else None
+        pub.seeker_name = names.get(insp.seeker_id)
+        pub.inspector_name = names.get(insp.inspector_id)
+        prop = properties.get(insp.property_id)
+        if prop:
+            cover = covers.get(prop.id)
+            pub.property_summary = InspectionPropertySummary(
+                id=prop.id, title=prop.title, area=prop.area, city=prop.city or prop.state,
+                cover_url=stored_object_url(cover) if cover else None,
+                listing_available=prop.status == "published" and prop.deleted_at is None and prop.available_units > 0,
+            )
+        result.append(pub)
+    return result
+
+
 async def inspection_public(db: AsyncSession, insp: Inspection) -> InspectionPublic:
-    """Serialize an Inspection, attaching the latest quote (highest version,
-    tie → newest created_at) as `latest_quote`."""
-    pub = InspectionPublic.model_validate(insp)
-    result = await db.execute(
-        select(InspectionQuote)
-        .where(InspectionQuote.inspection_id == insp.id)
-        .order_by(InspectionQuote.version.desc(), InspectionQuote.created_at.desc())
-        .limit(1)
-    )
-    quote = result.scalars().first()
-    pub.latest_quote = QuotePublic.model_validate(quote) if quote else None
-    return pub
+    return (await inspection_public_many(db, [insp]))[0]
 
 
 async def _ensure_can_view(db: AsyncSession, inspection: Inspection, user: User) -> None:
@@ -164,7 +216,7 @@ async def my_inspections(
             return []
     result = await db.execute(q.order_by(Inspection.created_at.desc()).limit(100))
     inspections = list(result.scalars().all())
-    return [await inspection_public(db, insp) for insp in inspections]
+    return await inspection_public_many(db, inspections)
 
 
 # NOTE: defined before GET /{inspection_id} for clarity; FastAPI matches the
@@ -205,4 +257,5 @@ async def get_inspection(
         raise NotFoundError("Inspection not found")
     await _ensure_can_view(db, inspection, user)
     return await inspection_public(db, inspection)
+
 
