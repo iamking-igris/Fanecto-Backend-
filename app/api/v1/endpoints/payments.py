@@ -10,6 +10,11 @@ from app.api.deps import get_current_user, require_roles
 from app.database.session import get_db
 from app.integrations.payments import rental_checkout
 from app.models.payment import Payment
+from app.models.inspection import Inspection, InspectionQuote
+from app.models.property import Property
+from app.core.config import get_settings
+from app.core.exceptions import NotFoundError
+from app.services import hosted_collection
 from app.models.platform import RentPaymentRequest as Rent
 from app.models.user import User
 from app.services import rent_service as rentals
@@ -123,13 +128,35 @@ async def verify_rent(reference: str, db: AsyncSession = Depends(get_db),
     return await rentals.confirm(db, reference, user)
 
 
+@router.get("/config")
+async def payment_config(user: User = Depends(get_current_user)):
+    return {"mode": rental_checkout.mode(),
+            "roommate_connection_fee": get_settings().roommate_connection_fee_ngn}
+
+
+@router.post("/checkout/{reference}/verify")
+async def verify_checkout(reference: str, db: AsyncSession = Depends(get_db),
+                          user: User = Depends(require_roles("student", "seeker"))):
+    if reference.startswith("rent-"):
+        return await rentals.confirm(db, reference, user)
+    return await hosted_collection.confirm(db, reference, user)
+
+
 @router.post("/rent-webhook")
 async def rent_webhook(request: Request, db: AsyncSession = Depends(get_db)):
+    """One authenticated webhook for rental, inspection, roommate and transfers."""
     rental_checkout.authenticate(await request.body(), request.headers)
     event = await request.json()
-    reference = (event.get("data") or {}).get("reference")
-    if event.get("event") == "charge.success" and isinstance(reference, str) and reference.startswith("rent-"):
-        return await rentals.confirm(db, reference)
+    data = event.get("data") or {}
+    reference = data.get("reference")
+    if event.get("event") == "charge.success" and isinstance(reference, str):
+        if reference.startswith("rent-"):
+            return await rentals.confirm(db, reference)
+        if reference.startswith(("insp-", "rm-")):
+            return await hosted_collection.confirm(db, reference)
+    if event.get("event") in {"transfer.success", "transfer.failed", "transfer.reversed"}:
+        from app.api.v1.endpoints.payouts import handle_transfer_event
+        await handle_transfer_event(db, event)
     return {"ok": True}
 
 
@@ -148,13 +175,26 @@ class PaymentOut(BaseModel):
     inspector_share: int
     roommate_connection_id: str | None
     created_at: datetime
+    inspector_id: str | None = None
+    quote_id: str | None = None
+    test: bool = False
 
 
 @router.get("/history", response_model=list[PaymentOut], response_model_exclude_none=True)
 async def payment_history(response: Response, db: AsyncSession = Depends(get_db),
                           user: User = Depends(get_current_user)):
     response.headers["Cache-Control"] = "private, no-store"
-    rows = await db.scalars(select(Payment).where(Payment.payer_id == user.id)
+    visible = Payment.payer_id == user.id
+    if user.role == "inspector":
+        visible = visible | ((Payment.kind == "inspection") & Payment.inspection_id.in_(
+            select(Inspection.id).where(Inspection.inspector_id == user.id)) &
+            Payment.status.in_(["captured", "settlement_pending", "settled", "refunded", "refund_pending"]))
+    if user.role in {"landlord", "agent"}:
+        manager = Property.owner_user_id if user.role == "landlord" else Property.agent_user_id
+        visible = visible | ((Payment.kind == "inspection") & Payment.inspection_id.in_(
+            select(Inspection.id).join(Property, Property.id == Inspection.property_id).where(manager == user.id)) &
+            Payment.status.in_(["captured", "settlement_pending", "settled", "refunded", "refund_pending"]))
+    rows = await db.scalars(select(Payment).where(visible)
                             .order_by(Payment.created_at.desc()).limit(100))
     billed = set(await db.scalars(select(Rent.payment_id).where(
         Rent.to_user_id == user.id, Rent.payment_id.is_not(None),
@@ -163,7 +203,14 @@ async def payment_history(response: Response, db: AsyncSession = Depends(get_db)
     history = []
     for payment in rows:
         row = PaymentOut.model_validate(payment)
+        row.test = payment.provider in (None, "", "mock", "paystack_test", "none")
+        if payment.kind == "inspection":
+            job = await db.get(Inspection, payment.inspection_id)
+            quote = await db.scalar(select(InspectionQuote).where(InspectionQuote.payment_id == payment.id))
+            row.inspector_id = job.inspector_id if job else None
+            row.quote_id = quote.id if quote else None
         if payment.kind == "rental" and payment.id not in billed:
             row.fanecto_fee = None
         history.append(row)
     return history
+

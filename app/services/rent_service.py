@@ -235,13 +235,25 @@ async def pay_rent_request(db, *, user, request_id):
     if mode == "disabled":
         raise ConflictError("Rent checkout has not been enabled")
     if req.checkout_reference:
-        if not req.checkout_url or not mode.startswith("paystack"):
+        if not mode.startswith("paystack"):
             raise ConflictError("Check payment status")
-        return {"status": "pending", "checkout_url": req.checkout_url}
-    req.checkout_reference = "rent-" + uuid.uuid4().hex
-    if mode == "mock":
-        return await capture(db, req, prop, mode)
-    req.checkout_url = await checkout.initialize(req.checkout_reference, req.total_payable, user.email)
+        expected = "rent-test-" if mode == "paystack_test" else "rent-live-"
+        if not req.checkout_reference.startswith(expected) and (mode == "paystack" or req.checkout_reference.startswith("rent-live-")):
+            raise ConflictError("This checkout belongs to another payment environment. Check payment status.")
+        if req.checkout_url:
+            return {"status": "pending", "checkout_url": req.checkout_url}
+        # Never generate a new reference after an uncertain initialization.
+    else:
+        prefix = "rent-test-" if mode == "paystack_test" else "rent-live-" if mode == "paystack" else "rent-"
+        req.checkout_reference = prefix + uuid.uuid4().hex
+        if mode == "mock":
+            return await capture(db, req, prop, mode)
+    await db.commit()
+    req = await db.get(Rent, request_id, with_for_update=True, populate_existing=True)
+    if req.payment_id:
+        return {"status": req.status, "payment_id": req.payment_id}
+    if not req.checkout_url:
+        req.checkout_url = await checkout.initialize(req.checkout_reference, req.total_payable, user.email)
     return {"status": "pending", "checkout_url": req.checkout_url}
 
 
@@ -250,7 +262,11 @@ async def confirm(db, reference, user=None):
     if not req or (user and req.to_user_id != user.id):
         raise NotFoundError("Checkout not found")
     if req.payment_id:
-        return {"status": req.status, "payment_id": req.payment_id}
+        payment = await db.get(Payment, req.payment_id)
+        return {"status": req.status, "payment_id": req.payment_id, "provider": payment.provider if payment else None}
+    mode = checkout.mode()
+    if (reference.startswith("rent-test-") and mode != "paystack_test") or (reference.startswith("rent-live-") and mode != "paystack"):
+        raise ConflictError("Checkout belongs to another payment environment")
     if not await checkout.verified(reference, req.total_payable):
         return {"status": "pending"}
     # A late bank transfer must never take a unit from another student.
@@ -283,6 +299,9 @@ async def capture(db, req, prop, mode):
         amount=payment.amount, payment_id=payment.id, user_id=req.to_user_id,
         note=f"Rent {req.annual_rent}; refundable deposit {req.deposit}; fee {payment.fanecto_fee}",
     ))
+    if not accepted:
+        db.add(Refund(payment_id=payment.id, amount=payment.amount,
+                      status="initiated", reason="rental_reservation_expired"))
     if accepted and not req.renewal_of:
         await mark_property_rented(db, property_id=req.property_id,
                                    renter_user_id=req.to_user_id, rented_at=req.paid_at)
@@ -323,3 +342,4 @@ async def reminders(db, user_id=None):
                 id=key, user_id=uid, title=title, kind="rent", link=link,
                 body=f"{req.property_title} expires on {req.period_end}.",
             ).on_conflict_do_nothing(index_elements=["id"]))
+

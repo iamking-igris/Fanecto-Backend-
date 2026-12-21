@@ -1,4 +1,4 @@
-"""Hosted Paystack checkout for rent only. No keys or payment credentials go to the SPA."""
+"""Hosted Paystack checkout for all collection flows. No keys or payment credentials go to the SPA."""
 import hashlib
 import hmac
 import time
@@ -26,7 +26,7 @@ def mode():
 
 async def _call(path, payload=None):
     if not mode().startswith("paystack"):
-        raise ConflictError("Hosted rent checkout is unavailable")
+        raise ConflictError("Hosted checkout is unavailable")
     try:
         async with httpx.AsyncClient(timeout=12) as client:
             res = await client.request(
@@ -68,7 +68,11 @@ async def verified(reference, amount):
 def authenticate(body: bytes, headers):
     settings = get_settings()
     if not mode().startswith("paystack"):
-        raise ForbiddenError("Rent checkout not enabled")
+        raise ForbiddenError("Hosted checkout not enabled")
+    # Standard Paystack webhooks are HMAC-SHA512 with the API secret.
+    expected = hmac.new(settings.payment_secret_key.encode(), body, hashlib.sha512).hexdigest()
+    if hmac.compare_digest(expected.encode(), headers.get("x-paystack-signature", "").encode()):
+        return
     secret = settings.payment_webhook_secret
     if secret:
         pairs = [item.strip().partition("=") for item in headers.get("paystack-signature", "").split(",")]
@@ -78,8 +82,5 @@ def authenticate(body: bytes, headers):
             if any(hmac.compare_digest(expected.encode(), value.partition(":")[2].encode())
                    for key, _, value in pairs if key == "v1"):
                 return
-    else:
-        expected = hmac.new(settings.payment_secret_key.encode(), body, hashlib.sha512).hexdigest()
-        if hmac.compare_digest(expected.encode(), headers.get("x-paystack-signature", "").encode()):
-            return
     raise ForbiddenError("Invalid webhook signature")
+

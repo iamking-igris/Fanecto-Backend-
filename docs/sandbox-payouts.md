@@ -1,15 +1,36 @@
-# Payout sandbox — never use production data
+# Shared payment and settlement lifecycle
 
-Use an isolated staging database with the current application migrations. Configure only on the API host:
+Rent (landlord or authorized agent), inspection quotes and roommate connection fees all use the same hosted checkout configuration and server-side verification. The browser return URL is not evidence of payment. Paystack verification checks the reference, amount, currency, environment and status. A pending payment cannot unlock a service. A late verified payment that cannot be fulfilled is queued for refund review.
+
+## Staging
+
+Use an isolated staging database with current migrations. On the backend:
 
     ENVIRONMENT=staging
-    PAYOUT_TEST_ENABLED=true
-    PAYMENT_SECRET_KEY=sk_test_REPLACE_WITH_PAYSTACK_TEST_SECRET
     RENT_CHECKOUT=paystack_test
+    PAYMENT_SECRET_KEY=sk_test_REPLACE_WITH_YOUR_TEST_SECRET
+    PAYOUT_TEST_ENABLED=true
+    PAYOUT_LIVE_ENABLED=false
 
-Run python -m scripts.setup_sandbox_payouts from the backend root, then restart the API. SQLite dev startup creates the two sandbox tables automatically. The feature is off by default and rejects production and live keys. Do not switch a live deployment to staging. Set PAYOUT_TEST_ENABLED=false to disable. Do not reuse sandbox destinations for live payouts.
+Retain the startup command that runs `alembic upgrade head` and `python -m scripts.setup_sandbox_payouts` before starting Uvicorn. The setup script idempotently creates the sandbox and live settlement tables; it does not make any transfers. Local SQLite mock checkout is for development only.
 
-1. Sign in with password-enabled test providers. In Settings → Bank account & payouts use Zenith (057), 1000000001. Verify the read-only name and confirm with the Fanecto password, not a bank PIN. Google-only accounts without a password cannot confirm yet. Paystack test names can differ. Account lookup does not prove ownership. Limit access to testers and redact query strings, credentials and request bodies in logs.
-2. Complete a new sandbox rental or mock inspection including final report. No live payments qualify. Rental base excludes deposits and Fanecto fees. For jointly listed rentals an administrator must verify the agreement and enter the commission in whole naira out of the rent; do not assume a percentage. Both accounts must be configured. This is a test allocation, not proof of entitlement.
-3. Admin overview → Test payout approvals. Review identity and completion, approve, then send each test transfer. Use Verify transfer to reconcile against Paystack by reference. Refresh provider history. No automatic dispatch, no live settlement, optional signed transfer webhook at /api/v1/payouts/webhook (use a dedicated test integration; do not replace the rent webhook). Check provider dashboard if OTP or manual follow-up is needed. Unknown outcomes stay processing: never resend blindly. Changed accounts, failed and reversed payouts require manual investigation. Do not use the older inspection earnings buckets as settlement records.
-4. Before production: implement independent identity checks and OAuth reauthentication, unified webhook routing and automated reconciliation, disputes, agreement-backed commission snapshots, funding and ledger controls, audited retry/rejection and distributed rate limits. Review provider eligibility, fees, retention and operational controls.
+Configure the Paystack webhook to the backend's `/api/v1/payments/webhook`. The hosted checkout returns to `FRONTEND_URL/payments`. The webhook verifies the HMAC signature and dispatches charge and transfer events. Use separate Paystack test/live credentials and separate databases. Never change a live deployment to staging.
+
+1. Create a rent request, accept an inspection quote or pay for a roommate connection. Pending payments can be checked from payment history. Check that repeat callbacks produce one ledger entry and one fulfilled request.
+2. Providers save a payout destination under Bank account & payouts. The bank name lookup and Fanecto password confirmation are mandatory (Google-only accounts without a password require a separate reauthentication solution). Name lookup does not prove ownership. Test account example: Zenith (057), 1000000001. Never use a bank PIN or collect card details in Fanecto.
+3. Complete rent or a final inspection report. Admin reviews eligible payments, verifies each destination and approves the allocation. The 5% rent and 20% inspection charges are added to the student's bill. Deposits are excluded from rent earnings. Agent commissions on jointly listed rentals are manually allocated from base rent according to the existing agreement. Roommate fee is the platform's connection charge, not rent or a payout to the listing owner.
+4. Admin explicitly sends a test transfer, then reconciles by reference. Follow any required OTP approval in Paystack. No automatic transfer. If the outcome is uncertain, do not resend blindly. For a declined inspection access request or other late capture, review and submit the refund, then verify its status. Test transfers and test payments do not qualify for real settlement.
+
+## Production preparation
+
+Live mode is disabled by default. Only after completing test-mode checks, confirming Paystack's business eligibility, funding, legal and operational controls, and obtaining authorization, configure a separate production deployment:
+
+    ENVIRONMENT=production
+    RENT_CHECKOUT=paystack_live
+    PAYMENT_SECRET_KEY=sk_live_REPLACE_WITH_YOUR_LIVE_SECRET
+    PAYOUT_TEST_ENABLED=false
+    PAYOUT_LIVE_ENABLED=true
+
+Live destinations and transfers use separate tables. Providers must reconfirm their accounts and be identity-verified; admins must review and explicitly release transfers. Live payout approvals accept only live verified captures, never test/mock payments. Refund sends require the corresponding payout mode to be enabled. For ambiguous payment, transfer or refund results, reconcile against the provider dashboard before any retry.
+
+Before launch, test live-mode behavior with an authorized business and controlled amounts; establish audit, refund/dispute handling, reconciliation, deposit custody, agreement-backed commission controls, rate limits, account ownership and secure OAuth reauthentication. Do not treat local tests or test-mode settlement as proof that live money movement works. No automated reconciliation worker or automatic payout scheduler is included.

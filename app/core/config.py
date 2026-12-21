@@ -43,6 +43,7 @@ class Settings(BaseSettings):
     chat_whisper_path: str = ""
     rent_checkout: Literal["auto", "disabled", "mock", "paystack_test", "paystack_live"] = "auto"
     payout_test_enabled: bool = False
+    payout_live_enabled: bool = False
     payment_provider: str = ""
     payment_secret_key: str = ""
     payment_public_key: str = ""
@@ -90,3 +91,4 @@ class Settings(BaseSettings):
 @lru_cache
 def get_settings() -> Settings:
     return Settings()
+
