@@ -16,6 +16,7 @@ from sqlalchemy.exc import IntegrityError
 
 from app.api.deps import get_current_user
 from app.core.config import get_settings
+from app.core.exceptions import ForbiddenError
 from app.core.security import verify_password
 from app.database.base import Base
 from app.database.session import get_db
@@ -119,17 +120,41 @@ def admin(user=Depends(get_current_user)):
     return user
 
 
+logger = logging.getLogger(__name__)
+
+
 async def pay(path, payload=None, params=None):
     secret = key()
+    # Log only the operation and upstream status, never account numbers, names,
+    # passwords, response bodies, recipient codes, secrets, or full URLs.
+    operation = path.split("/")[0]
+    if path == "bank/resolve":
+        operation = "bank/resolve"
+    status = None
     try:
         async with httpx.AsyncClient(timeout=8) as client:
             r = await client.request("POST" if payload else "GET", "https://api.paystack.co/" + path,
                                      headers={"Authorization": "Bearer " + secret}, json=payload, params=params)
+            status = r.status_code
             result = r.json()
-            if r.is_success and result.get("status") is True and result.get("data") is not None:
+            if r.is_success and isinstance(result, dict) and result.get("status") is True and result.get("data") is not None:
                 return result
-    except (httpx.HTTPError, ValueError, AttributeError):
+    except (httpx.HTTPError, ValueError):
         pass
+    logger.warning("Paystack payout operation=%s upstream_status=%s", operation, status)
+    if status in (401, 403):
+        raise HTTPException(503, "Paystack rejected the payout credentials or permissions. Contact Fanecto support.")
+    if path == "bank/resolve" and status in (400, 404, 422):
+        message = "Paystack could not verify this bank account. Check the bank and account number."
+        if payout_mode() == "test":
+            message += " For test mode, use Zenith Bank (057), 1000000001."
+        raise HTTPException(422, message)
+    if path == "bank":
+        raise HTTPException(502, "Paystack bank directory is unavailable. Retry shortly.")
+    if path == "bank/resolve":
+        raise HTTPException(502, "Paystack account verification is unavailable. Retry shortly.")
+    if path == "transferrecipient":
+        raise HTTPException(502, "Paystack could not create the payout recipient. No payout account was changed. Retry shortly.")
     raise HTTPException(502, "Paystack could not confirm this request. Check the details and retry.")
 
 
@@ -183,19 +208,20 @@ def proof(uid, details, name, stamp):
 
 
 async def lookup(user, details):
-    limit(user.id)
     bank = next((x["name"] for x in await banks(user) if x["code"] == details.bank), None)
     if not bank:
         raise HTTPException(422, "Select a supported bank.")
     data = (await pay("bank/resolve", params={"bank_code": details.bank, "account_number": details.number}))["data"]
-    name = (data.get("account_name") or "").strip()
-    if not name or data.get("account_number") != details.number:
+    name = data.get("account_name") if isinstance(data, dict) else None
+    name = name.strip() if isinstance(name, str) else ""
+    if not name or len(name) > 200 or data.get("account_number") != details.number:
         raise HTTPException(422, "Account not resolved.")
     return bank, name
 
 
 @router.post("/resolve")
 async def resolve(body: Details, user=Depends(provider)):
+    limit(user.id)
     bank, name = await lookup(user, body)
     return dict(bank=bank, name=name, proof=proof(user.id, body, name, int(time.time())))
 
@@ -206,19 +232,25 @@ def masked(d):
 
 @router.put("/account")
 async def save(body: Confirm, user=Depends(provider), db=Depends(get_db)):
-    if not body.consent or not user.password_hash:
-        raise HTTPException(403, "Consent and a password-enabled account are required.")
-    bank, name = await lookup(user, body)
+    limit(user.id)
+    if not body.consent:
+        raise ForbiddenError("Confirm the destination and consent before saving.")
+    if not user.password_hash:
+        raise ForbiddenError("This account has no Fanecto password. Contact support to set up secure reauthentication.")
     stamp = body.proof.partition(".")[0]
-    if not re.fullmatch("[0-9]{10}", stamp) or not 0 <= time.time()-int(stamp) < 300 or not hmac.compare_digest(
-            body.proof.encode(), proof(user.id, body, name, stamp).encode()):
+    if not re.fullmatch("[0-9]{10}", stamp) or not 0 <= time.time()-int(stamp) < 300:
         raise HTTPException(409, "Account details changed or expired. Verify again.")
     if not verify_password(body.password.get_secret_value(), user.password_hash):
-        raise HTTPException(403, "Reauthentication failed.")
+        raise ForbiddenError("Incorrect Fanecto password. Try again.")
+    bank, name = await lookup(user, body)
+    if not hmac.compare_digest(body.proof.encode(), proof(user.id, body, name, stamp).encode()):
+        raise HTTPException(409, "Account details changed or expired. Verify again.")
     data = (await pay("transferrecipient", dict(type="nuban", currency="NGN", name=name,
                                                 account_number=body.number, bank_code=body.bank)))["data"]
-    details = data.get("details") or {}
-    if (data.get("domain") != payout_mode() or not data.get("active") or not data.get("recipient_code")
+    details = data.get("details") if isinstance(data, dict) else None
+    if (not isinstance(details, dict) or data.get("domain") != payout_mode()
+            or data.get("active") is not True or not isinstance(data.get("recipient_code"), str)
+            or not data["recipient_code"].startswith("RCP_") or len(data["recipient_code"]) > 128
             or details.get("account_number") != body.number or details.get("bank_code") != body.bank):
         raise HTTPException(409, "Recipient did not match the confirmed account.")
     D = destination_model()
