@@ -15,6 +15,7 @@ from app.core.logging import setup_logging
 from app.database.base import Base
 from app.database.session import get_engine
 from app.services.rent_cleanup import cleanup_loop
+from app.services.payment_reconciliation import reconciliation_loop
 import app.models  # noqa: F401
 
 logger = logging.getLogger(__name__)
@@ -29,12 +30,15 @@ async def lifespan(_: FastAPI):
         async with engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
     cleanup = asyncio.create_task(cleanup_loop())
+    reconciliation = asyncio.create_task(reconciliation_loop())
     try:
         yield
     finally:
-        cleanup.cancel()
-        with suppress(asyncio.CancelledError):
-            await cleanup
+        for task in (cleanup, reconciliation):
+            task.cancel()
+        for task in (cleanup, reconciliation):
+            with suppress(asyncio.CancelledError):
+                await task
         await engine.dispose()
 
 
@@ -104,3 +108,4 @@ def create_app() -> FastAPI:
 
 
 app = create_app()
+
