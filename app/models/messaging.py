@@ -3,7 +3,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, String, Text, UniqueConstraint, func
+from sqlalchemy import DateTime, ForeignKey, String, Text, UniqueConstraint, func, true
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database.base import Base
@@ -85,3 +85,13 @@ class RentalIncident(Base):
     decided: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     appeal: Mapped[str | None] = mapped_column(String(500))
     resolution: Mapped[str | None] = mapped_column(String(300))
+
+
+
+class ChatPresence(Base):
+    """Account-level preference and a durable last-seen checkpoint."""
+    __tablename__ = "chat_presence"
+
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    visible: Mapped[bool] = mapped_column(default=True, server_default=true(), nullable=False)
+    last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
