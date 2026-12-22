@@ -25,6 +25,7 @@ from app.integrations.storage.purposes import PUBLIC_PURPOSES
 from app.models.property import Property, PropertyImage, SavedProperty
 from app.models.inspection import Inspection
 from app.models.user import User
+from app.services.agent_listing_policy import can_publish_agent
 from app.services.property_status import (
     PUBLIC_LISTING_STATUS,
     has_active_paid_rental,
@@ -731,7 +732,9 @@ async def publish_property(
     user: User = Depends(require_roles("landlord", "agent", "admin")),
 ) -> dict:
     prop = await _property_for_edit(db, property_id, user)
-    # Product rule: verification required for initial publication — enforce when verification workflow live
+    if user.role == "agent" and not can_publish_agent(user):
+        raise ForbiddenError("Agent verification is required to publish listings")
+    # Property verification is separate from account verification.
     if prop.verification_status not in {"verified", "unverified"} and user.role != "admin":
         raise ValidationAppError("Property not eligible for publication")
     if prop.status not in {"draft", "unpublished", "rented", "published"}:
