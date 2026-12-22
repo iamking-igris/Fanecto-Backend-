@@ -65,12 +65,12 @@ async def ensure_active(db, uid):
 
 
 async def screen(db, user, thread, body, attachments=None, source="text"):
-    if thread.context != "rental" or user.role not in ("student", "landlord"):
+    if thread.context != "rental" or user.role not in ("student", "landlord", "agent"):
         return
     roles = list(await db.scalars(select(User.role).join(
         ConversationParticipant, User.id == ConversationParticipant.user_id
     ).where(ConversationParticipant.conversation_id == thread.id)))
-    if sorted(roles) != ["landlord", "student"]:
+    if sorted(roles) not in (["landlord", "student"], ["agent", "student"]):
         return
     parts = [(source, body)] + [("filename", a["name"]) for a in attachments or []]
     copies = []
@@ -99,7 +99,7 @@ async def screen(db, user, thread, body, attachments=None, source="text"):
         return
     kind, (reason, definite, normalized, pos) = hit
     message = "Message blocked. Keep contact and payments on Fanecto."
-    if user.role == "student":
+    if user.role != "landlord":
         raise ValidationAppError(message + " No strike recorded.")
     digest = hmac.new(get_settings().session_secret.encode(),
                       json.dumps([thread.id, user.id, kind, normalized]).encode(), hashlib.sha256).hexdigest()

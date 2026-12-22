@@ -375,7 +375,7 @@ async def eligible(db, p):
         d = await db.get(destination_model(), uid)
         people.append(dict(uid=uid, role=u.role, profile=u.display_name, account=masked(d),
                            mismatch=bool(d and d.name.casefold() != u.display_name.casefold())))
-    return dict(payment=p.id, kind=p.kind, amount=amount, people=people)
+    return dict(payment=p.id, kind=p.kind, amount=amount, people=people, commission=p.management_commission)
 
 
 @router.get("/review")
@@ -415,6 +415,8 @@ async def approve(pid: str, body: Approval, user=Depends(admin), db=Depends(get_
         raise HTTPException(409, "Refresh and review the payout accounts.")
     amounts = [item["amount"]]
     if len(people) == 2:
+        if p.management_commission is not None and body.commission != p.management_commission:
+            raise HTTPException(422, "Commission must match the frozen management agreement.")
         if body.commission is None or body.commission >= item["amount"]:
             raise HTTPException(422, "Confirm the agreed agent commission in naira.")
         amounts = [item["amount"] - body.commission, body.commission]

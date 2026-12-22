@@ -71,9 +71,11 @@ class RentRequestOut(BaseModel):
     test: bool = False
     fanecto_fee: int | None = None
     net_rent: int | None = None
+    management_participant: bool = False
+    agent_commission: int | None = None
 
 
-def view(req, user, provider=None, payment_status=None):
+def view(req, user, provider=None, payment_status=None, owner_id=None):
     data = RentRequestOut.model_validate(req)
     # Frozen totals distinguish earlier provider-funded agreements without repricing them.
     added = req.total_payable - req.annual_rent - req.deposit
@@ -82,7 +84,12 @@ def view(req, user, provider=None, payment_status=None):
         data.checkout_reference = None
     data.checkout_mode = rental_checkout.mode()
     data.test = bool(req.payment_id and provider in (None, "", "mock", "paystack_test", "none"))
-    if user.id == req.from_user_id:
+    entitled = req.management_agent_id is not None and user.id in (owner_id, req.management_agent_id)
+    data.management_participant = entitled
+    if entitled:
+        data.agent_commission = req.management_commission
+        data.net_rent = req.management_commission if user.id == req.management_agent_id else req.annual_rent - req.management_commission
+    elif user.id == req.from_user_id:
         data.fanecto_fee = req.fanecto_fee
         data.net_rent = req.annual_rent - req.fanecto_fee if req.months and added == 0 else req.annual_rent
     if req.status in rentals.OPEN and req.due_date < rentals.today().isoformat():
@@ -95,19 +102,24 @@ def view(req, user, provider=None, payment_status=None):
 @router.post("/rent-requests", response_model=RentRequestOut, response_model_exclude_none=True)
 async def create_rent_request(body: RentRequestCreate, db: AsyncSession = Depends(get_db),
                               user: User = Depends(require_roles("landlord", "agent"))):
-    return view(await rentals.create_rent_request(db, user=user, body=body), user)
+    req = await rentals.create_rent_request(db, user=user, body=body)
+    prop = await db.get(Property, req.property_id)
+    return view(req, user, owner_id=prop.owner_user_id)
 
 
 @router.get("/rent-requests", response_model=list[RentRequestOut], response_model_exclude_none=True)
 async def my_rent_requests(response: Response, db: AsyncSession = Depends(get_db),
                            user: User = Depends(get_current_user)):
     response.headers["Cache-Control"] = "private, no-store"
-    rows = await db.execute(select(Rent, Payment.provider, Payment.status, rentals.unrefunded())
+    rows = await db.execute(select(Rent, Payment.provider, Payment.status, rentals.unrefunded(), Property.owner_user_id)
         .outerjoin(Payment, Payment.id == Rent.payment_id)
-        .where((Rent.to_user_id == user.id) | (Rent.from_user_id == user.id))
+        .outerjoin(Property, Property.id == Rent.property_id)
+        .where((Rent.to_user_id == user.id) | (Rent.from_user_id == user.id) |
+               ((Rent.payment_id.is_not(None)) & (Rent.management_agent_id.is_not(None)) &
+                ((Payment.rental_owner_id == user.id) | (Payment.rental_agent_id == user.id))))
         .order_by(Rent.created_at.desc()))
-    return [view(req, user, provider, status if clear else "refunded")
-            for req, provider, status, clear in rows]
+    return [view(req, user, provider, status if clear else "refunded", owner_id)
+            for req, provider, status, clear, owner_id in rows]
 
 
 @router.post("/rent-requests/{request_id}/respond", response_model=RentRequestOut, response_model_exclude_none=True)
