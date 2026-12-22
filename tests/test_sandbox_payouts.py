@@ -78,6 +78,9 @@ async def flow(monkeypatch):
         approval = p.Approval(versions=versions[:2], reviewed=True, commission=10000)
         with pytest.raises(HTTPException):
             await p.approve("rent", approval.model_copy(update={"versions":[]}), admin, db)
+        payment.management_commission = 10000
+        with pytest.raises(HTTPException):
+            await p.approve("rent", approval.model_copy(update={"commission":9000}), admin, db)
         await p.approve("rent", approval, admin, db)
         with pytest.raises(HTTPException):
             await p.approve("rent", approval, admin, db)

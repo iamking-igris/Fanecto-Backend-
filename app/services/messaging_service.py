@@ -100,14 +100,25 @@ async def open_rental_conversation(
         raise NotFoundError("Property not found")
     if prop.status != STATUS_PUBLISHED:
         raise ConflictError("Rental chat is only available for a published listing")
-    if user.id == prop.owner_user_id:
+    if user.id in (prop.owner_user_id, prop.agent_user_id):
         raise ForbiddenError("You cannot start a rental chat on your own listing")
 
+    # New enquiries go to the assigned agent; existing threads stay intact.
+    manager_id = prop.owner_user_id
+    if prop.agent_user_id and prop.agent_user_id != prop.owner_user_id:
+        manager = await db.get(User, prop.agent_user_id)
+        from app.services.agent_listing_policy import can_publish_agent
+        from app.models.platform import AgentAgreement
+        active = await db.scalar(select(AgentAgreement.id).where(
+            AgentAgreement.property_id == prop.id, AgentAgreement.agent_id == prop.agent_user_id,
+            AgentAgreement.status == "active"))
+        if active and manager and can_publish_agent(manager):
+            manager_id = manager.id
     existing = await _find_rental_conversation(
         db,
         property_id=prop.id,
         renter_id=user.id,
-        landlord_id=prop.owner_user_id,
+        landlord_id=manager_id,
     )
     if existing is not None:
         return existing
@@ -120,7 +131,7 @@ async def open_rental_conversation(
     db.add(conv)
     await db.flush()
     db.add(ConversationParticipant(conversation_id=conv.id, user_id=user.id))
-    db.add(ConversationParticipant(conversation_id=conv.id, user_id=prop.owner_user_id))
+    db.add(ConversationParticipant(conversation_id=conv.id, user_id=manager_id))
     greeting = (body or "").strip()
     if greeting:
         await db.flush()

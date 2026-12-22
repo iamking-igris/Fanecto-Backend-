@@ -14,7 +14,7 @@ from app.core.permissions import can_manage_property
 from app.integrations.payments import rental_checkout as checkout
 from app.models.messaging import Conversation, ConversationParticipant, Message
 from app.models.payment import LedgerEntry, Payment, Refund
-from app.models.platform import Notification, RentPaymentRequest as Rent
+from app.models.platform import AgentAgreement, Notification, RentPaymentRequest as Rent
 from app.models.property import Property
 from app.models.user import User
 from app.services.inspection_finance import rental_platform_fee
@@ -59,9 +59,16 @@ async def check_listing(db, req, *, reserve=False):
         role=provider.role, owner_id=prop.owner_user_id, agent_id=prop.agent_user_id, user_id=provider.id
     ):
         raise ForbiddenError("The sender cannot manage this listing")
-    if provider.role == "landlord":
+    if provider.role == "landlord" or prop.owner_user_id != provider.id:
         from app.services.rental_safety import ensure_active
-        await ensure_active(db, provider.id)
+        await ensure_active(db, prop.owner_user_id)
+    if provider.role == "agent" and provider.id != prop.owner_user_id:
+        from app.services.agent_listing_policy import can_publish_agent
+        agreement = await db.scalar(select(AgentAgreement.id).where(
+            AgentAgreement.property_id == prop.id, AgentAgreement.status == "active",
+            AgentAgreement.agent_id == provider.id))
+        if not agreement or not can_publish_agent(provider):
+            raise ForbiddenError("Agent management authorization is no longer active")
     if req.renewal_of:
         previous = await db.get(Rent, req.renewal_of)
         if not previous or not previous.months or previous.status != "paid" or (
@@ -172,6 +179,18 @@ async def create_rent_request(db: AsyncSession, *, user: User, body):
     ))
     if outstanding:
         raise ConflictError("Withdraw or decline the open request before revising the agreement")
+    # Freeze the management entitlement at the time of the rental offer.
+    req.management_commission = 0
+    if prop.agent_user_id and prop.agent_user_id != prop.owner_user_id:
+        agreement = await db.scalar(select(AgentAgreement).where(
+            AgentAgreement.property_id == prop.id, AgentAgreement.agent_id == prop.agent_user_id,
+            AgentAgreement.status == "active"))
+        if agreement:
+            req.management_agent_id = agreement.agent_id
+            req.management_commission = amount * agreement.commission_value // 100
+        else:
+            # Existing manually assigned properties retain their legacy review flow.
+            req.management_commission = None
     req.property_title = prop.title
     req.provider_name, req.tenant_name = user.display_name, tenant.display_name
     db.add(req)
@@ -284,7 +303,9 @@ async def capture(db, req, prop, mode):
     payment = Payment(
         id=str(uuid.uuid4()), kind="rental", payer_id=req.to_user_id,
         rental_owner_id=prop.owner_user_id if accepted else None,
-        rental_agent_id=prop.agent_user_id if accepted else None,
+        rental_agent_id=(req.management_agent_id if req.management_commission is not None
+                         else prop.agent_user_id) if accepted else None,
+        management_commission=req.management_commission if accepted else None,
         amount=req.total_payable, status="captured" if accepted else "review_required",
         provider=mode, provider_reference=req.checkout_reference,
         idempotency_key=f"rent-{req.id}", property_id=req.property_id,

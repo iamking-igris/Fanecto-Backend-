@@ -832,7 +832,7 @@ def test_profile_and_roommate_migration_keeps_existing_rows(tmp_path):
         ).fetchone()
         assert listing == ("Old room", "active", 10_000, None, None, None)
         version = conn.execute("SELECT version_num FROM alembic_version").fetchone()
-        assert version == ("4da3c91ef710",)
+        assert version == ("853ac6e74012",)
         assert conn.execute("SELECT body FROM messages WHERE id = 'message-existing'").fetchone() == ("Original text",)
         for table in ("message_likes", "message_replies", "conversation_pins"):
             assert conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone() == (0,)

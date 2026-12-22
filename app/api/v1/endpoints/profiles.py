@@ -86,6 +86,21 @@ async def inspectors_directory(response: Response, db: AsyncSession = Depends(ge
     return result
 
 
+@router.get("/agents")
+async def agents_directory(response: Response, db: AsyncSession = Depends(get_db),
+                           viewer: User = Depends(get_current_user)):
+    if viewer.role not in ("landlord", "admin"):
+        raise ForbiddenError("Only landlords can browse agents")
+    from app.services.agent_listing_policy import can_publish_agent
+    people = await db.scalars(select(User).where(User.role == "agent", User.account_status == "active")
+                            .order_by(User.display_name, User.id))
+    result = []
+    for person in people:
+        info = await profile(person.id, response, db, viewer)
+        result.append({**info, "eligible": can_publish_agent(person)})
+    return result
+
+
 @router.get("/{user_id}")
 async def profile(user_id: str, response: Response, db: AsyncSession = Depends(get_db),
                   viewer: User = Depends(get_current_user)):

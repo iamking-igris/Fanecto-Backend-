@@ -380,7 +380,7 @@ async def _property_for_edit(
     db: AsyncSession, property_id: str, user: User
 ) -> Property:
     """Owner, listing agent, or admin. Deleted rows are hidden (404)."""
-    prop = await db.get(Property, property_id)
+    prop = await db.get(Property, property_id, with_for_update=True)
     if prop is None or _is_deleted(prop):
         raise NotFoundError("Property not found")
     if not _can_edit_property(prop, user):
@@ -792,6 +792,8 @@ async def delete_property(
     Refused while a rent payment still has the listing marked rented.
     """
     prop = await _property_for_edit(db, property_id, user)
+    if user.role != "admin" and prop.owner_user_id != user.id:
+        raise ForbiddenError("Only the owner can delete a listing")
     if has_active_paid_rental(prop):
         raise ConflictError(
             "Cannot delete this listing while it has an active paid rental",
