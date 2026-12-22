@@ -559,3 +559,54 @@ def test_property_geo_filters(client):
     ):
         resp = client.get("/api/v1/properties", params=params)
         assert resp.status_code == 422, (params, resp.text)
+
+
+def test_agent_listing_verification_optional_only_in_test_mode(client, monkeypatch):
+    from app.core.config import get_settings
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "environment", "development")
+    monkeypatch.setattr(settings, "rent_checkout", "mock")
+    token, agent_id = _register(client, "agent")
+    headers = _headers(token)
+    me = client.get("/api/v1/auth/me", headers=headers).json()
+    assert me["agent_listing_test_mode"] is True
+    assert me["verification_status"] == "unverified"
+    assert me["fanecto_verified"] is False
+
+    listing = _create_property(client, token)
+    assert listing["owner_user_id"] == agent_id
+    published = client.post(f"/api/v1/properties/{listing['id']}/publish", headers=headers)
+    assert published.status_code == 200, published.text
+    assert published.json()["status"] == "published"
+
+    other_token, _ = _register(client, "agent")
+    other = client.post(f"/api/v1/properties/{listing['id']}/publish", headers=_headers(other_token))
+    assert other.status_code in (403, 404)
+
+    monkeypatch.setattr(settings, "rent_checkout", "disabled")
+    draft = _create_property(client, token)
+    assert client.get("/api/v1/auth/me", headers=headers).json()["agent_listing_test_mode"] is False
+    denied = client.post(f"/api/v1/properties/{draft['id']}/publish", headers=headers)
+    assert denied.status_code == 403, denied.text
+
+
+def test_agent_listing_policy_blocks_production_bypass(monkeypatch):
+    from types import SimpleNamespace
+
+    from app.core.config import get_settings
+    from app.services.agent_listing_policy import agent_listing_test_enabled, can_publish_agent
+
+    settings = get_settings()
+    agent = SimpleNamespace(role="agent", account_status="active", verification_status="unverified")
+    monkeypatch.setattr(settings, "environment", "development")
+    monkeypatch.setattr(settings, "rent_checkout", "mock")
+    assert can_publish_agent(agent)
+    agent.account_status = "suspended"
+    assert not can_publish_agent(agent)
+    agent.account_status = "active"
+    monkeypatch.setattr(settings, "environment", "production")
+    assert not agent_listing_test_enabled()
+    assert not can_publish_agent(agent)
+    agent.verification_status = "verified"
+    assert can_publish_agent(agent)

@@ -2,10 +2,11 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from pydantic import BaseModel, EmailStr, Field, field_validator, model_validator
+from pydantic import BaseModel, EmailStr, Field, computed_field, field_validator, model_validator
 
 from app.integrations.storage.factory import stored_object_url
 from app.schemas.availability import AvailabilityPublic, availability_for
+from app.services.agent_listing_policy import agent_listing_test_enabled
 
 
 def _avatar_url(object_key: str | None) -> str | None:
@@ -112,6 +113,11 @@ class UserPublic(BaseModel):
     created_at: datetime
 
     model_config = {"from_attributes": True}
+
+    @computed_field
+    @property
+    def agent_listing_test_mode(self) -> bool:
+        return self.role == "agent" and self.account_status == "active" and agent_listing_test_enabled()
 
     @model_validator(mode="before")
     @classmethod
