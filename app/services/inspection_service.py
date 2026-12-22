@@ -322,6 +322,9 @@ async def submit_report(
     if existing.scalar_one_or_none():
         raise ConflictError("Report already submitted")
 
+    from app.services.inspection_media import validate_report_media
+
+    body = await validate_report_media(body, inspection.inspector_id)
     report = InspectionReport(
         inspection_id=inspection_id,
         inspector_id=user.id,
@@ -343,4 +346,5 @@ async def submit_report(
     )
     await db.flush()
     return report
+
 
