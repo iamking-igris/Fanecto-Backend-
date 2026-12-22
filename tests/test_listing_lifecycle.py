@@ -737,7 +737,20 @@ def test_inspection_and_roommate_fees_do_not_mark_rented(client):
         headers=_headers(roommate_seeker_token),
     )
     assert connected.status_code == 200, connected.text
-    assert connected.json()["paid"] is True
+    connection_id = connected.json()["id"]
+    assert connected.json()["paid"] is False
+    approved = client.post(
+        f"/api/v1/roommates/connections/{connection_id}/decide",
+        json={"accept": True},
+        headers=_headers(roommate_host_token),
+    )
+    assert approved.status_code == 200, approved.text
+    paid = client.post(
+        f"/api/v1/roommates/connections/{connection_id}/pay",
+        headers=_headers(roommate_seeker_token),
+    )
+    assert paid.status_code == 200, paid.text
+    assert paid.json()["paid"] is True
 
     body = client.get(f"/api/v1/properties/{pid}").json()
     assert body["status"] == "published"
