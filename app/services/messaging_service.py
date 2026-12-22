@@ -103,17 +103,11 @@ async def open_rental_conversation(
     if user.id in (prop.owner_user_id, prop.agent_user_id):
         raise ForbiddenError("You cannot start a rental chat on your own listing")
 
-    # New enquiries go to the assigned agent; existing threads stay intact.
-    manager_id = prop.owner_user_id
-    if prop.agent_user_id and prop.agent_user_id != prop.owner_user_id:
-        manager = await db.get(User, prop.agent_user_id)
-        from app.services.agent_listing_policy import can_publish_agent
-        from app.models.platform import AgentAgreement
-        active = await db.scalar(select(AgentAgreement.id).where(
-            AgentAgreement.property_id == prop.id, AgentAgreement.agent_id == prop.agent_user_id,
-            AgentAgreement.status == "active"))
-        if active and manager and can_publish_agent(manager):
-            manager_id = manager.id
+    # New enquiries go to the managing agent on a handed-over listing, or to
+    # the agent who posted their own listing. Existing threads stay intact.
+    from app.services.property_management import inquiry_recipient
+
+    manager_id, _recipient_role = await inquiry_recipient(db, prop)
     existing = await _find_rental_conversation(
         db,
         property_id=prop.id,

@@ -5,6 +5,7 @@ from app.api.v1.endpoints import (
     agreements,
     auth,
     inspections,
+    leads,
     messages,
     notifications,
     payments,
@@ -21,6 +22,7 @@ from app.api.v1.endpoints import (
 api_router = APIRouter()
 api_router.include_router(auth.router)
 api_router.include_router(agreements.router)
+api_router.include_router(leads.router)
 api_router.include_router(properties.router)
 api_router.include_router(profiles.router)
 api_router.include_router(inspections.router)
