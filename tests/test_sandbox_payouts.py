@@ -94,16 +94,16 @@ async def flow(monkeypatch):
         assert not await p.eligible(db, payment)
         db.add(p.Inspection(id="job", property_id="home", seeker_id=student.id, inspector_id=inspector.id,
                             status="report_ready", report_status="ready", payout_status="eligible"))
-        db.add(p.InspectionQuote(inspection_id="job", inspection_fee=5000, total_payable=6000,
-                                 fanecto_share=1000, inspector_share=5000, scheduled_at=p.now(),
+        db.add(p.InspectionQuote(inspection_id="job", inspection_fee=5000, total_payable=5000,
+                                 fanecto_share=1000, inspector_share=4000, scheduled_at=p.now(),
                                  payment_id="inspection", status="paid"))
-        inspection = p.Payment(id="inspection", kind="inspection", amount=6000, fanecto_fee=1000,
-                               inspector_share=5000, inspection_id="job", payer_id=student.id,
+        inspection = p.Payment(id="inspection", kind="inspection", amount=5000, fanecto_fee=1000,
+                               inspector_share=4000, inspection_id="job", payer_id=student.id,
                                provider="mock", status="captured", idempotency_key="example2")
         db.add(inspection)
         await db.flush()
-        assert (await p.eligible(db, inspection))["amount"] == 5000
-        db.add(p.Refund(payment_id=inspection.id, amount=6000, status="initiated"))
+        assert (await p.eligible(db, inspection))["amount"] == 4000
+        db.add(p.Refund(payment_id=inspection.id, amount=5000, status="initiated"))
         await db.flush()
         assert not await p.eligible(db, inspection)
     await engine.dispose()

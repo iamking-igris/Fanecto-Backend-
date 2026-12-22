@@ -88,8 +88,8 @@ def _full_chain(client):
     )
     assert resp.status_code == 200, resp.text
     quote = resp.json()
-    assert quote["total_payable"] == 30_000
-    assert quote["fanecto_share"] == 5_000 and quote["inspector_share"] == 25_000
+    assert quote["total_payable"] == 25_000
+    assert quote["fanecto_share"] == 5_000 and quote["inspector_share"] == 20_000
 
     return {
         "seeker_token": seeker_token,
@@ -121,7 +121,9 @@ def test_full_inspection_chain_with_report_access(client):
     assert seeker_mine[0]["id"] == inspection_id
     assert seeker_mine[0]["latest_quote"] is not None
     assert seeker_mine[0]["latest_quote"]["id"] == quote_id
-    assert seeker_mine[0]["latest_quote"]["total_payable"] == 30_000
+    assert seeker_mine[0]["latest_quote"]["total_payable"] == 25_000
+    assert seeker_mine[0]["latest_quote"]["fanecto_share"] == 5_000
+    assert seeker_mine[0]["latest_quote"]["inspector_share"] == 20_000
 
     resp = client.get("/api/v1/inspections/mine", headers=_auth(inspector_token))
     assert resp.status_code == 200
@@ -155,7 +157,14 @@ def test_full_inspection_chain_with_report_access(client):
     )
     assert resp.status_code == 200, resp.text
     assert resp.json()["status"] == "captured"
-    assert resp.json()["amount"] == 30_000
+    assert resp.json()["amount"] == 25_000
+
+    history = client.get("/api/v1/payments/history", headers=_auth(seeker_token))
+    assert history.status_code == 200, history.text
+    payment = next(row for row in history.json() if row["inspection_id"] == inspection_id)
+    assert payment["amount"] == 25_000
+    assert payment["fanecto_fee"] == 5_000
+    assert payment["inspector_share"] == 20_000
 
     # conversation created on payment
     resp = client.get(f"/api/v1/inspections/{inspection_id}", headers=_auth(seeker_token))

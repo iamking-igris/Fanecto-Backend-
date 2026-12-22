@@ -37,7 +37,7 @@ uvicorn app.main:app --reload --port 8000
 ## Product rules (server-side)
 
 - Rent platform fee **5% of agreed rent, added to the tenant bill, excluding refundable deposits**
-- Inspection **20% added to the student bill**. The inspector keeps all quoted items. Transport is included in the fee basis by default; pass-through transport is exempt.
+- Inspection **20% deducted from the inspector payout**. The student pays the quoted items only. Transport is included in the fee basis by default; pass-through transport is exempt.
 - Roommate connection **₦3,000**
 - Rental chat is available on a published listing without an inspection. Inspection chat still unlocks only after payment. Roommate chat still unlocks only after a paid, accepted connection.
 - Quote accept/decline only (no counter-offer)

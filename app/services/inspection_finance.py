@@ -1,4 +1,4 @@
-"""Server-side mirror of frontend inspection-finance rules."""
+"""Server-side inspection fee split: student pays quoted items; Fanecto deducts 20% from the inspector."""
 
 from __future__ import annotations
 
@@ -46,13 +46,15 @@ def calculate_inspection_fees(
     else:
         split_basis = inspection_fee + other_fee
     fanecto = int_naira(split_basis * settings.inspection_platform_rate)
-    inspector = total
+    # Student pays the quoted items only. Fanecto's 20% is deducted from the
+    # inspector payout so inspector_share + fanecto_share == total_payable.
+    inspector = total - fanecto
     return InspectionFeeBreakdown(
         inspection_fee=inspection_fee,
         transport_fee=transport_fee,
         other_fee=other_fee,
         other_label=other_label,
-        total_payable=total + fanecto,
+        total_payable=total,
         split_basis=split_basis,
         fanecto_share=fanecto,
         inspector_share=inspector,

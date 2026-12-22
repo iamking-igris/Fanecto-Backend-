@@ -41,7 +41,7 @@ async def test_hosted_collection_is_idempotent_and_unlocks_only_after_verified(m
             job = Inspection(id="job", property_id="property", seeker_id=student.id,
                              inspector_id=inspector.id, status="payment_pending")
             quote = InspectionQuote(id="quote", inspection_id=job.id, version=1, inspection_fee=5000,
-                    total_payable=6000, fanecto_share=1000, inspector_share=5000, status="accepted",
+                    total_payable=5000, fanecto_share=1000, inspector_share=4000, status="accepted",
                     scheduled_at=datetime.now(timezone.utc))
             listing = RoommateListing(id="room", creator_id=owner.id, title="Room", location="Lagos",
                                       contribution_ngn=100000, roommates_wanted=1)
@@ -50,7 +50,7 @@ async def test_hosted_collection_is_idempotent_and_unlocks_only_after_verified(m
             init = await h.inspection_checkout(db, student, quote.id)
             assert init["status"] == "pending" and not job.chat_unlocked and job.paid_at is None
             assert (await h.inspection_checkout(db, student, quote.id))["reference"] == init["reference"]
-            assert len(initialized) == 1 and initialized[0][1] == 6000
+            assert len(initialized) == 1 and initialized[0][1] == 5000
             with pytest.raises(NotFoundError):
                 await h.confirm(db, init["reference"], owner)
             assert (await h.confirm(db, init["reference"], student))["status"] == "pending"
@@ -58,6 +58,9 @@ async def test_hosted_collection_is_idempotent_and_unlocks_only_after_verified(m
             assert (await h.confirm(db, init["reference"], student))["status"] == "captured"
             assert (await h.confirm(db, init["reference"]))["status"] == "captured"
             assert quote.status == "paid" and job.chat_unlocked and job.conversation_id
+            captured = await db.get(Payment, init["payment_id"])
+            assert captured.amount == 5000 and captured.fanecto_fee == 1000 and captured.inspector_share == 4000
+            assert job.fee_total == 5000
             assert await db.scalar(select(func.count()).select_from(LedgerEntry)) == 1
             await db.commit()
             c = await request_connection(db, student, listing.id)

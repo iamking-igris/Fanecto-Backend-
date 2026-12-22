@@ -67,7 +67,7 @@ async def test_worker_recovers_rent_inspection_and_roommate_without_browser(monk
             job = Inspection(id="job", property_id=prop.id, seeker_id=student.id, inspector_id=inspector.id,
                              status="payment_pending")
             quote = InspectionQuote(id="quote", inspection_id=job.id, version=1, inspection_fee=5000,
-                                    total_payable=6000, fanecto_share=1000, inspector_share=5000,
+                                    total_payable=5000, fanecto_share=1000, inspector_share=4000,
                                     status="accepted", scheduled_at=now)
             req = Rent(id="rental", property_id=prop.id, from_user_id=landlord.id, to_user_id=student.id,
                        annual_rent=100000, fanecto_fee=5000, total_payable=105000,
@@ -108,6 +108,11 @@ async def test_worker_recovers_rent_inspection_and_roommate_without_browser(monk
             assert c.paid and c.status == "accepted" and c.chat_unlocked
             job = await db.get(Inspection, "job")
             assert job.paid_at and job.chat_unlocked and job.status == "awaiting_property_authorization"
+            inspection_pay = await db.scalar(select(Payment).where(Payment.kind == "inspection"))
+            assert inspection_pay.amount == 5000
+            assert inspection_pay.fanecto_fee == 1000
+            assert inspection_pay.inspector_share == 4000
+            assert job.fee_total == 5000
             assert await db.scalar(select(func.count()).select_from(Payment)) == 3
             assert await db.scalar(select(func.count()).select_from(LedgerEntry)) == 3
             assert await pending_refs(db, "paystack_test") == ([], [])
