@@ -10,6 +10,7 @@ from app.database.session import get_db
 from app.models.user import User
 from app.models.messaging import Message
 from app.core.exceptions import ForbiddenError, NotFoundError, ValidationAppError
+from app.api.v1.endpoints import presence as presence_endpoints
 from app.api.v1.endpoints.uploads import _parse_key, _require_owner, _read_stat, _access_payload
 from app.integrations.storage.purposes import normalize_content_type
 from app.services import messaging_service
@@ -267,3 +268,7 @@ async def get_message(conversation_id: str, message_id: str,
     msg = await messaging_service.require_message(db, conversation_id, message_id)
     metadata = await messaging_service.message_metadata(db, user=user, messages=[msg])
     return _message_out(msg, metadata.get(msg.id))
+
+
+
+router.include_router(presence_endpoints.router)
