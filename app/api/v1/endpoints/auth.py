@@ -52,6 +52,10 @@ async def update_me(
         raise ValidationAppError(
             "inspector_fee_min must be less than or equal to inspector_fee_max"
         )
+    if "service_areas" in updates:
+        if user.role != "agent":
+            raise ValidationAppError("Only agents can update service_areas on this profile")
+        user.service_areas = updates.pop("service_areas") or []
     for field, value in updates.items():
         setattr(user, field, value)
     await db.flush()

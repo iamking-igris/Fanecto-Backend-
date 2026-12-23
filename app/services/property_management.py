@@ -185,7 +185,7 @@ def listing_kind(prop: Property, viewer: User | None) -> str:
 
 
 def can_propose_for(prop: Property, viewer: User | None, agreement: AgentAgreement | None) -> bool:
-    if viewer is None or viewer.role != "landlord" or viewer.id != prop.owner_user_id:
+    if viewer is None or viewer.account_status != "active":
         return False
     if prop.deleted_at is not None or prop.status == "deleted":
         return False
@@ -193,7 +193,11 @@ def can_propose_for(prop: Property, viewer: User | None, agreement: AgentAgreeme
         return False
     if agreement and agreement.status in OPEN_AGREEMENT_STATUSES:
         return False
-    return True
+    if viewer.role == "landlord" and viewer.id == prop.owner_user_id:
+        return True
+    if viewer.role == "agent" and viewer.id != prop.owner_user_id:
+        return True
+    return False
 
 
 async def management_fields(

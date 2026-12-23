@@ -130,7 +130,15 @@ Paid inspections that are awaiting property authorization, confirmed, or schedul
 
 `POST /api/v1/inspections/{id}/chat-inspector` lets the landlord or managing agent open or reuse a dedicated chat with the assigned inspector. Optional `message` is sent on that call. Repeating the call returns the same conversation. Both parties see it in `GET /api/v1/messages/conversations` and can send messages on the existing conversation endpoints.
 
-Apply Alembic revision `c8f2a91d04e7` before serving this version against PostgreSQL.
+Apply Alembic revision `d4a91c07e2b8` before serving this version against PostgreSQL. It adds agent availability and `service_areas` columns on `users`.
+
+## Agent availability, service areas, and earnings
+
+- `GET /api/v1/agents/me/availability` returns the signed-in agent's saved weekly schedule. If nothing has been saved, the response uses `status=not_configured`, all seven days disabled, empty slots, and the agent's current `service_areas`.
+- `PUT /api/v1/agents/me/availability` validates and stores that schedule. The body may use a structured `days` array, the `/agent/availability` toggle map (`Mon`…`Sun`), or an inspector-like `week` object. Optional `slots`/`windows`, per-day `notes`, a top-level `notes` string, `status` (`open`/`paused`/`not_configured`), and `accepting_enquiries`/`on` are accepted.
+- `PATCH /api/v1/auth/me` accepts `service_areas` for agents. `/auth/me` and provider profile cards return the normalized list.
+- `GET /api/v1/payouts/me` still returns `mode`, `account`, and `history`. Agents also receive `pending_payouts`, `commission_ledger`, `total_commission_earned`, `pending_payout_total`, and `paid_out_total`.
+- Agents may `POST /api/v1/agreements` on a landlord listing. `GET /api/v1/agreements/proposal-options` works for agents and includes eligible `landlords` plus proposable `properties`.
 
 ## Tests
 

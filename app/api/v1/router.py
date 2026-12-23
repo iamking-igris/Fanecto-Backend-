@@ -2,6 +2,7 @@ from fastapi import APIRouter
 
 from app.api.v1.endpoints import (
     admin,
+    agents,
     agreements,
     auth,
     inspections,
@@ -22,6 +23,7 @@ from app.api.v1.endpoints import (
 
 api_router = APIRouter()
 api_router.include_router(auth.router)
+api_router.include_router(agents.router)
 api_router.include_router(agreements.router)
 api_router.include_router(leads.router)
 api_router.include_router(properties.router)

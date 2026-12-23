@@ -5,6 +5,7 @@ from datetime import datetime
 from pydantic import BaseModel, EmailStr, Field, computed_field, field_validator, model_validator
 
 from app.integrations.storage.factory import stored_object_url
+from app.schemas.agent_availability import normalize_service_areas, stored_service_areas
 from app.schemas.availability import AvailabilityPublic, availability_for
 from app.services.agent_listing_policy import agent_listing_test_enabled
 
@@ -46,6 +47,14 @@ class ProfileUpdate(BaseModel):
     city: str | None = Field(default=None, max_length=128)
     inspector_fee_min: int | None = Field(default=None, ge=0)
     inspector_fee_max: int | None = Field(default=None, ge=0)
+    service_areas: list[str] | None = Field(default=None, max_length=30)
+
+    @field_validator("service_areas")
+    @classmethod
+    def _normalize_service_areas(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return []
+        return normalize_service_areas(value)
 
     @field_validator("bio", "school", "campus", "area", "city", mode="before")
     @classmethod
@@ -108,6 +117,7 @@ class UserPublic(BaseModel):
     inspector_availability: AvailabilityPublic | None = None
     inspector_fee_min: int | None = None
     inspector_fee_max: int | None = None
+    service_areas: list[str] = []
     identity_document_label: str | None = None
     identity_document_on_file: bool = False
     created_at: datetime
@@ -142,6 +152,8 @@ class UserPublic(BaseModel):
                 )
             elif "identity_document_on_file" not in payload:
                 payload["identity_document_on_file"] = False
+            if "service_areas" not in payload or payload.get("service_areas") is None:
+                payload["service_areas"] = []
             return payload
         computed = {"avatar_url", "identity_document_on_file"}
         payload = {
@@ -151,6 +163,11 @@ class UserPublic(BaseModel):
         }
         if getattr(data, "role", None) == "inspector":
             payload["inspector_availability"] = availability_for(data)
+            payload["service_areas"] = availability_for(data).service_areas
+        elif getattr(data, "role", None) == "agent":
+            payload["service_areas"] = stored_service_areas(data)
+        else:
+            payload["service_areas"] = stored_service_areas(data)
         payload["avatar_url"] = _avatar_url(getattr(data, "avatar_object_key", None))
         document_key = getattr(data, "identity_document_object_key", None)
         payload["identity_document_on_file"] = bool(document_key)

@@ -185,25 +185,28 @@ async def confirm(db, reference, user=None, *, internal_mock=False):
         db.add(InspectionAccessAuthorization(inspection_id=job.id, actor_user_id=p.payer_id,
                  actor_role="student", status="pending", note="Awaiting landlord or authorized agent"))
         await ensure_inspection_conversation(db, inspection=job)
-        db.add(Notification(user_id=job.inspector_id, title="Inspection payment confirmed", body="Await property access approval.", kind="inspection", link="/inspector/inspections"))
+        from app.services.inspection_service import add_inspection_notification, queue_inspection_updated
+        await add_inspection_notification(
+            db,
+            user_id=job.inspector_id,
+            title="Inspection payment confirmed",
+            body="Await property access approval.",
+        )
         prop = await db.get(Property, job.property_id)
         if prop:
-            db.add(Notification(
+            await add_inspection_notification(
+                db,
                 user_id=prop.owner_user_id,
                 title="Inspection awaiting property access",
                 body="A paid inspection needs your access decision.",
-                kind="inspection",
-                link="/landlord/inspections",
-            ))
+            )
             if prop.agent_user_id and prop.agent_user_id != prop.owner_user_id:
-                db.add(Notification(
+                await add_inspection_notification(
+                    db,
                     user_id=prop.agent_user_id,
                     title="Inspection awaiting property access",
                     body="A paid inspection needs an access decision.",
-                    kind="inspection",
-                    link="/agent/inspections",
-                ))
-        from app.services.inspection_service import queue_inspection_updated
+                )
         await queue_inspection_updated(db, job)
     else:
         connection.paid = True
