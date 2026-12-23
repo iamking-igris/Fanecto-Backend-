@@ -15,6 +15,7 @@ from app.integrations.payments import rental_checkout as checkout
 from app.models.inspection import Inspection, InspectionAccessAuthorization, InspectionQuote
 from app.models.payment import LedgerEntry, Payment, Refund
 from app.models.platform import Notification
+from app.models.property import Property
 from app.models.roommate import RoommateConnection, RoommateListing
 from app.services import roommate_service as roommates
 
@@ -185,6 +186,25 @@ async def confirm(db, reference, user=None, *, internal_mock=False):
                  actor_role="student", status="pending", note="Awaiting landlord or authorized agent"))
         await ensure_inspection_conversation(db, inspection=job)
         db.add(Notification(user_id=job.inspector_id, title="Inspection payment confirmed", body="Await property access approval.", kind="inspection", link="/inspector/inspections"))
+        prop = await db.get(Property, job.property_id)
+        if prop:
+            db.add(Notification(
+                user_id=prop.owner_user_id,
+                title="Inspection awaiting property access",
+                body="A paid inspection needs your access decision.",
+                kind="inspection",
+                link="/landlord/inspections",
+            ))
+            if prop.agent_user_id and prop.agent_user_id != prop.owner_user_id:
+                db.add(Notification(
+                    user_id=prop.agent_user_id,
+                    title="Inspection awaiting property access",
+                    body="A paid inspection needs an access decision.",
+                    kind="inspection",
+                    link="/agent/inspections",
+                ))
+        from app.services.inspection_service import queue_inspection_updated
+        await queue_inspection_updated(db, job)
     else:
         connection.paid = True
         await roommates.unlock_chat(db, connection)

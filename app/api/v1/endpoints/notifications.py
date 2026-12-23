@@ -8,6 +8,8 @@ from app.core.exceptions import NotFoundError
 from app.database.session import get_db
 from app.models.platform import Notification
 from app.models.user import User
+from app.services.badges import badge_summary
+from app.services.realtime import queue_event
 from app.services.rent_service import reminders
 
 router = APIRouter(prefix="/notifications", tags=["notifications"])
@@ -23,6 +25,14 @@ class NotificationOut(BaseModel):
     created_at: object
 
     model_config = {"from_attributes": True}
+
+
+@router.get("/summary")
+async def notification_summary(
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    return await badge_summary(db, user)
 
 
 @router.get("", response_model=list[NotificationOut])
@@ -48,6 +58,7 @@ async def mark_all_read(
     await db.execute(
         update(Notification).where(Notification.user_id == user.id).values(read=True)
     )
+    queue_event(db, [user.id], "notification.updated", {"read": True, "all": True})
     return {"ok": True}
 
 

@@ -7,7 +7,12 @@ from pydantic import BaseModel, Field
 
 class InspectionRequestCreate(BaseModel):
     property_id: str
-    inspector_id: str
+    inspector_id: str | None = None
+    user_id: str | None = None
+    inspector_profile_id: str | None = None
+
+    def resolved_inspector_id(self) -> str:
+        return (self.inspector_id or self.user_id or self.inspector_profile_id or "").strip()
 
 
 class InspectionQuoteCreate(BaseModel):

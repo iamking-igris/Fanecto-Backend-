@@ -70,20 +70,9 @@ async def inspectors_directory(response: Response, db: AsyncSession = Depends(ge
     people = (await db.scalars(select(User).where(
         User.role == "inspector", User.account_status == "active",
     ).order_by(User.display_name, User.id))).all()
-    result = []
-    for person in people:
-        config = availability_for(person)
-        if person.inspector_weekly_schedule is not None and config.status != "open":
-            continue
-        # Reuse the public profile's verified job/review rules. No private fields.
-        info = await profile(person.id, response, db, viewer)
-        result.append({key: info[key] for key in (
-            "id", "display_name", "first_name", "last_name", "avatar_url",
-            "area", "city", "bio", "created_at", "identity_verified",
-            "fanecto_verified", "completed", "rating", "review_count",
-            "availability_status", "service_areas", "inspector_fee_min", "inspector_fee_max",
-        )})
-    return result
+    from app.services.inspector_directory import directory_cards
+
+    return await directory_cards(db, list(people))
 
 
 @router.get("/agents")

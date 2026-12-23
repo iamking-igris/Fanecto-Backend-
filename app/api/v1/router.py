@@ -12,6 +12,7 @@ from app.api.v1.endpoints import (
     payouts,
     properties,
     profiles,
+    realtime,
     roommates,
     support,
     safety,
@@ -30,6 +31,7 @@ api_router.include_router(messages.router)
 api_router.include_router(roommates.router)
 api_router.include_router(payments.router)
 api_router.include_router(notifications.router)
+api_router.include_router(realtime.router)
 api_router.include_router(support.router)
 api_router.include_router(admin.router)
 api_router.include_router(uploads.router)

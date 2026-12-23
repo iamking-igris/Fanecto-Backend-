@@ -155,6 +155,18 @@ async def open_rental_conversation(
         property_id=body.property_id.strip(),
         body=body.body,
     )
+    from app.models.messaging import ConversationParticipant
+    from app.services.realtime import queue_event
+    from sqlalchemy import select
+
+    participant_ids = list(
+        await db.scalars(
+            select(ConversationParticipant.user_id).where(
+                ConversationParticipant.conversation_id == conv.id
+            )
+        )
+    )
+    queue_event(db, participant_ids, "conversation.updated", {"id": conv.id})
     return await _conversation_out(db, conv, user)
 
 
