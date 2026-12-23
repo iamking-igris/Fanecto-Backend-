@@ -142,11 +142,12 @@ async def open_rental_conversation(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    """Start or return the rental chat between the caller and the landlord.
+    """Start or return the rental chat for a published listing.
 
-    Any authenticated user who does not own the listing can open this for a
-    published property. No paid inspection or rent request is required.
-    Calling it again returns the existing conversation.
+    Any authenticated user who does not own or manage the listing can open
+    this. Handed-over listings route the conversation to the managing agent;
+    other listings route to the landlord. Calling it again returns the
+    existing conversation.
     """
     conv = await messaging_service.open_rental_conversation(
         db,

@@ -18,7 +18,13 @@ from sqlalchemy import case, func, literal, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user, require_roles
-from app.core.exceptions import ConflictError, ForbiddenError, NotFoundError, ValidationAppError
+from app.core.exceptions import (
+    ConflictError,
+    ForbiddenError,
+    NotFoundError,
+    UnauthorizedError,
+    ValidationAppError,
+)
 from app.database.session import get_db
 from app.integrations.storage.factory import get_storage_provider, stored_object_url
 from app.integrations.storage.purposes import PUBLIC_PURPOSES
@@ -26,6 +32,14 @@ from app.models.property import Property, PropertyImage, SavedProperty
 from app.models.inspection import Inspection
 from app.models.user import User
 from app.services.agent_listing_policy import can_publish_agent
+from app.services.property_management import (
+    agreements_by_property,
+    inquiry_recipient,
+    managed_property_ids,
+    management_fields,
+    mine_filter,
+    users_by_id,
+)
 from app.services.property_status import (
     PUBLIC_LISTING_STATUS,
     has_active_paid_rental,
@@ -258,6 +272,16 @@ class PropertyPublic(BaseModel):
     rented_by_user_id: str | None = None
     rented_at: str | None = None
     deleted_at: str | None = None
+    # Agent-management cards. Existing clients can ignore these additive fields.
+    agent_managed: bool = False
+    managing_agent: dict | None = None
+    inquiry_recipient: str = "landlord"
+    inquiry_user_id: str | None = None
+    inquiry_contact: dict | None = None
+    listing_kind: str = "listed"
+    can_propose_agreement: bool = False
+    management: dict | None = None
+    landlord: dict | None = None
 
     model_config = {"from_attributes": True}
 
@@ -369,6 +393,17 @@ def _can_edit_property(prop: Property, user: User) -> bool:
     )
 
 
+async def _manages_property(db: AsyncSession, prop: Property, user: User) -> bool:
+    if _can_edit_property(prop, user):
+        return True
+    if user.role != "agent":
+        return False
+    from app.services.property_management import active_agreement
+
+    agreement = await active_agreement(db, prop.id, agent_id=user.id)
+    return agreement is not None
+
+
 def _can_view_property(prop: Property, user: User) -> bool:
     """Owner, listing agent, admin, and the student who rented it."""
     if _can_edit_property(prop, user):
@@ -383,7 +418,7 @@ async def _property_for_edit(
     prop = await db.get(Property, property_id, with_for_update=True)
     if prop is None or _is_deleted(prop):
         raise NotFoundError("Property not found")
-    if not _can_edit_property(prop, user):
+    if not await _manages_property(db, prop, user):
         raise ForbiddenError("Not your property")
     return prop
 
@@ -434,6 +469,9 @@ async def serialize_property(
     prop: Property,
     *,
     distance_km: float | None = None,
+    viewer: User | None = None,
+    agreement=None,
+    people: dict | None = None,
 ) -> dict:
     """Build the PropertyPublic dict for a property (incl. computed fields)."""
     images_result = await db.execute(
@@ -505,7 +543,45 @@ async def serialize_property(
         "rented_by_user_id": prop.rented_by_user_id,
         "rented_at": prop.rented_at.isoformat() if prop.rented_at else None,
         "deleted_at": prop.deleted_at.isoformat() if prop.deleted_at else None,
+        **(
+            await management_fields(
+                db, prop, viewer=viewer, agreement=agreement, people=people
+            )
+        ),
     }
+
+
+async def serialize_properties(
+    db: AsyncSession,
+    props: list[Property],
+    *,
+    viewer: User | None = None,
+    distances: dict[str, float] | None = None,
+) -> list[dict]:
+    agreements = await agreements_by_property(db, [prop.id for prop in props])
+    people_ids: set[str] = set()
+    for prop in props:
+        people_ids.add(prop.owner_user_id)
+        if prop.agent_user_id:
+            people_ids.add(prop.agent_user_id)
+        agreement = agreements.get(prop.id)
+        if agreement:
+            people_ids.add(agreement.landlord_id)
+            people_ids.add(agreement.agent_id)
+        recipient_id, _ = await inquiry_recipient(db, prop)
+        people_ids.add(recipient_id)
+    people = await users_by_id(db, people_ids)
+    return [
+        await serialize_property(
+            db,
+            prop,
+            distance_km=None if distances is None else distances.get(prop.id),
+            viewer=viewer,
+            agreement=agreements.get(prop.id),
+            people=people,
+        )
+        for prop in props
+    ]
 
 
 @router.get("", response_model=list[PropertyPublic])
@@ -520,7 +596,7 @@ async def list_properties(
             "Public lists ignore this and only return published listings."
         ),
     ),
-    limit: int = Query(default=50, le=100),
+    limit: int | None = Query(default=None, le=200),
     mine: bool = False,
     min_lat: float | None = Query(default=None, ge=-90, le=90),
     max_lat: float | None = Query(default=None, ge=-90, le=90),
@@ -553,16 +629,19 @@ async def list_properties(
     # than those rows.
     if not mine and status not in (None, PUBLIC_LISTING_STATUS):
         return []
+    # Public search stays at 50. The caller's inventory (`mine=true`) returns
+    # every owned or managed listing unless the client asks for a smaller page.
+    page_size = limit if limit is not None else (200 if mine else 50)
     distance = _haversine_km(near[0], near[1]) if near is not None else None
     if distance is not None:
         q = select(Property, distance.label("distance_km"))
     else:
         q = select(Property)
+    viewer = None
     if mine:
-        user = await get_current_user(authorization=authorization, db=db)
-        q = q.where(
-            (Property.owner_user_id == user.id) | (Property.agent_user_id == user.id)
-        )
+        viewer = await get_current_user(authorization=authorization, db=db)
+        managed_ids = await managed_property_ids(db, viewer.id) if viewer.role == "agent" else []
+        q = q.where(mine_filter(viewer, managed_ids))
         q = q.where(Property.deleted_at.is_(None), Property.status != "deleted")
         if status is not None:
             q = q.where(Property.status == status)
@@ -571,6 +650,11 @@ async def list_properties(
             Property.status == PUBLIC_LISTING_STATUS,
             Property.deleted_at.is_(None),
         )
+        if authorization:
+            try:
+                viewer = await get_current_user(authorization=authorization, db=db)
+            except (UnauthorizedError, ForbiddenError):
+                viewer = None
     if state:
         q = q.where(Property.state == state)
     if area:
@@ -596,14 +680,14 @@ async def list_properties(
         q = q.order_by(distance.asc(), Property.created_at.desc())
     else:
         q = q.order_by(Property.created_at.desc())
-    result = await db.execute(q.limit(limit))
+    result = await db.execute(q.limit(page_size))
     if near is not None:
-        return [
-            await serialize_property(db, prop, distance_km=float(dist))
-            for prop, dist in result.all()
-        ]
+        rows = result.all()
+        props = [prop for prop, _dist in rows]
+        distances = {prop.id: float(dist) for prop, dist in rows}
+        return await serialize_properties(db, props, viewer=viewer, distances=distances)
     props = list(result.scalars().all())
-    return [await serialize_property(db, prop) for prop in props]
+    return await serialize_properties(db, props, viewer=viewer)
 
 
 @router.get("/saved", response_model=list[PropertyPublic])
@@ -622,7 +706,36 @@ async def list_saved_properties(
         .order_by(SavedProperty.created_at.desc())
     )
     props = list(result.scalars().all())
-    return [await serialize_property(db, prop) for prop in props]
+    return await serialize_properties(db, props, viewer=user)
+
+
+@router.get("/mine", response_model=list[PropertyPublic])
+async def list_my_properties(
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+    status: str | None = Query(default=None),
+    limit: int | None = Query(default=None, le=200),
+) -> list[dict]:
+    """Inventory alias for GET /properties?mine=true.
+
+    Returns listings the caller owns and, for agents, listings they posted
+    plus properties under an active management agreement.
+    """
+    managed_ids = await managed_property_ids(db, user.id) if user.role == "agent" else []
+    q = (
+        select(Property)
+        .where(
+            mine_filter(user, managed_ids),
+            Property.deleted_at.is_(None),
+            Property.status != "deleted",
+        )
+        .order_by(Property.created_at.desc())
+        .limit(limit if limit is not None else 200)
+    )
+    if status is not None:
+        q = q.where(Property.status == status)
+    props = list((await db.scalars(q)).all())
+    return await serialize_properties(db, props, viewer=user)
 
 
 @router.get("/{property_id}", response_model=PropertyPublic)
@@ -634,16 +747,21 @@ async def get_property(
     prop = await db.get(Property, property_id)
     if not prop or _is_deleted(prop):
         raise NotFoundError("Property not found")
+    viewer = None
+    if authorization:
+        try:
+            viewer = await get_current_user(authorization=authorization, db=db)
+        except (UnauthorizedError, ForbiddenError):
+            viewer = None
     if prop.status != PUBLIC_LISTING_STATUS:
         # Drafts and unpublished listings are visible to the owner, the
         # listing agent, and an admin. A rented listing is also visible to
         # the student who paid. It still stays out of public search.
-        if authorization is None:
+        if viewer is None:
             raise NotFoundError("Property not found")
-        user = await get_current_user(authorization=authorization, db=db)
-        if not _can_view_property(prop, user):
+        if not _can_view_property(prop, viewer) and not await _manages_property(db, prop, viewer):
             raise NotFoundError("Property not found")
-    return await serialize_property(db, prop)
+    return await serialize_property(db, prop, viewer=viewer)
 
 
 @router.post("", response_model=PropertyPublic)
@@ -684,11 +802,14 @@ async def create_property(
         verification_status="unverified",
     )
     if user.role == "agent":
-        # Agent-created listings still need an owner; require owner assignment later
+        # Agent-posted listings are owned by the agent until a landlord
+        # assigns management of a landlord-owned home. Both columns stay set
+        # so ?mine=true and GET /properties/mine keep returning the row.
         prop.owner_user_id = user.id
+        prop.agent_user_id = user.id
     db.add(prop)
     await db.flush()
-    return await serialize_property(db, prop)
+    return await serialize_property(db, prop, viewer=user)
 
 
 @router.patch("/{property_id}", response_model=PropertyPublic)
@@ -722,7 +843,7 @@ async def update_property(
     for name, value in data.items():
         setattr(prop, name, value)
     await db.flush()
-    return await serialize_property(db, prop)
+    return await serialize_property(db, prop, viewer=user)
 
 
 @router.post("/{property_id}/publish", response_model=PropertyPublic)
@@ -753,7 +874,7 @@ async def publish_property(
     if previous != "published":
         prop.published_at = datetime.now(timezone.utc)
     await db.flush()
-    return await serialize_property(db, prop)
+    return await serialize_property(db, prop, viewer=user)
 
 
 @router.post("/{property_id}/unpublish", response_model=PropertyPublic)
@@ -765,14 +886,14 @@ async def unpublish_property(
     """Take a published listing off the public market. Idempotent."""
     prop = await _property_for_edit(db, property_id, user)
     if prop.status == "unpublished":
-        return await serialize_property(db, prop)
+        return await serialize_property(db, prop, viewer=user)
     if prop.status == "rented":
         raise ConflictError("A rented listing stays off the market until you relist it")
     if prop.status != "published":
         raise ConflictError("Only a published listing can be unpublished")
     prop.status = "unpublished"
     await db.flush()
-    return await serialize_property(db, prop)
+    return await serialize_property(db, prop, viewer=user)
 
 
 class PropertyDeleted(BaseModel):
