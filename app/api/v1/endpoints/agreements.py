@@ -88,6 +88,7 @@ async def serialize(db, a):
         history=json.loads(a.history_json or "[]"),
         landlord=public_person(owner),
         agent=public_person(agent),
+        can_end=a.status in ("pending", "active"),
     )
 
 
@@ -285,12 +286,21 @@ async def proposal_options(
         raise NotFoundError("Agent unavailable")
     properties = await _landlord_open_properties(db, user.id)
     agents = await _eligible_agents(db)
-    can_propose = bool(
-        prop
-        and agent
-        and can_publish_agent(agent)
-        and can_propose_for(prop, user, agreement)
-    )
+    # Opening the modal without a preselected listing/agent must not freeze
+    # can_propose at false: the current landlord UI loads options once, then
+    # lets the landlord pick from `properties` and `agents`.
+    selected_property_ok = prop is None or can_propose_for(prop, user, agreement)
+    selected_agent_ok = agent is None or can_publish_agent(agent)
+    has_property_choice = any(row["can_propose_agreement"] for row in properties)
+    has_agent_choice = any(row.get("eligible") for row in agents)
+    if prop and agent:
+        can_propose = bool(selected_property_ok and selected_agent_ok)
+    elif prop:
+        can_propose = bool(selected_property_ok and has_agent_choice)
+    elif agent:
+        can_propose = bool(selected_agent_ok and has_property_choice)
+    else:
+        can_propose = bool(has_property_choice and has_agent_choice)
     return {
         "property_id": prop.id if prop else inferred_property_id,
         "agent_id": agent.id if agent else inferred_agent_id,
