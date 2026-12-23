@@ -44,6 +44,13 @@ class User(Base):
     inspector_fee_max: Mapped[int | None] = mapped_column(Integer, nullable=True)
     inspector_activated: Mapped[bool] = mapped_column(Boolean, default=False)
     availability_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # Agent weekly availability and public service areas. Inspectors keep
+    # inspector_service_areas; agents persist their own list here.
+    service_areas: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    agent_availability: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    agent_availability_updated_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     fanecto_verified: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(

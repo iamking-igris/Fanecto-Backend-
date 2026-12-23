@@ -225,9 +225,12 @@ async def decline_inquiry(inspection_id: str, db: AsyncSession = Depends(get_db)
         raise ConflictError("A quote already exists for this request")
     job.status = "declined"
     job.cancelled_at = datetime.now(timezone.utc)
-    db.add(Notification(user_id=job.seeker_id, title="Inspection request declined",
-                        body="The inspector cannot take this request. You can choose another inspector.",
-                        kind="inspection", link="/inspections"))
+    await inspection_service.add_inspection_notification(
+        db,
+        user_id=job.seeker_id,
+        title="Inspection request declined",
+        body="The inspector cannot take this request. You can choose another inspector.",
+    )
     await db.flush()
     await inspection_service.queue_inspection_updated(db, job)
     return await inspection_public(db, job, user)

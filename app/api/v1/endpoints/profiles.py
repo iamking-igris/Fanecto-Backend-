@@ -15,6 +15,7 @@ from app.models.inspection import Inspection, InspectionReport
 from app.models.payment import Payment, Refund
 from app.models.platform import Review
 from app.models.user import User
+from app.schemas.agent_availability import stored_service_areas
 from app.schemas.availability import availability_for
 from app.services.messaging_service import _participant_avatar
 
@@ -117,8 +118,10 @@ async def profile(user_id: str, response: Response, db: AsyncSession = Depends(g
     test_ratings = [r["rating"] for r in reviews if r["test"]]
     config = availability_for(person) if person.role == "inspector" else None
     return {
-        "availability_status": config.status if config else None,
-        "service_areas": config.service_areas if config else [],
+        "availability_status": config.status if config else (
+            (person.agent_availability or {}).get("status") if person.role == "agent" else None
+        ),
+        "service_areas": config.service_areas if config else stored_service_areas(person),
         "inspector_fee_min": person.inspector_fee_min if config else None,
         "inspector_fee_max": person.inspector_fee_max if config else None,
         "id": person.id, "role": person.role, "display_name": person.display_name,

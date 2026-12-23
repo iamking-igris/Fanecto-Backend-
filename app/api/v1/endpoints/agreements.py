@@ -42,7 +42,8 @@ class Terms(BaseModel):
 
 class Proposal(BaseModel):
     property_id: str
-    agent_id: str
+    agent_id: str | None = None
+    landlord_id: str | None = None
     commission: int = Field(default=DEFAULT_COMMISSION, ge=0, le=99, strict=True)
     responsibilities: str = Field(
         default=DEFAULT_RESPONSIBILITIES, min_length=1, max_length=3000
@@ -238,6 +239,7 @@ async def _landlord_open_properties(db: AsyncSession, landlord_id: str) -> list[
                     await db.get(User, landlord_id),
                     agreement,
                 ),
+                "landlord_id": landlord_id,
                 "management": None
                 if agreement is None
                 else {
@@ -249,6 +251,81 @@ async def _landlord_open_properties(db: AsyncSession, landlord_id: str) -> list[
             }
         )
     return rows
+
+
+async def _agent_proposable_properties(
+    db: AsyncSession, agent: User, *, landlord_id: str | None = None
+) -> list[dict]:
+    query = (
+        select(Property)
+        .where(
+            Property.deleted_at.is_(None),
+            Property.status != "deleted",
+            Property.owner_user_id != agent.id,
+        )
+        .order_by(Property.created_at.desc())
+    )
+    if landlord_id:
+        query = query.where(Property.owner_user_id == landlord_id)
+    props = list(await db.scalars(query))
+    owner_ids = {prop.owner_user_id for prop in props}
+    owners = {
+        person.id: person
+        for person in (
+            await db.scalars(select(User).where(User.id.in_(owner_ids)))
+        ).all()
+    } if owner_ids else {}
+    rows = []
+    for prop in props:
+        owner = owners.get(prop.owner_user_id)
+        if not owner or owner.role != "landlord" or owner.account_status != "active":
+            continue
+        agreement = await open_agreement(db, prop.id)
+        rows.append(
+            {
+                "id": prop.id,
+                "title": prop.title,
+                "status": prop.status,
+                "area": prop.area,
+                "city": prop.city,
+                "state": prop.state,
+                "agent_user_id": prop.agent_user_id,
+                "agent_managed": is_handed_over(prop),
+                "landlord_id": owner.id,
+                "can_propose_agreement": can_propose_for(prop, agent, agreement),
+                "management": None
+                if agreement is None
+                else {
+                    "id": agreement.id,
+                    "status": agreement.status,
+                    "agent_id": agreement.agent_id,
+                    "commission": agreement.commission_value,
+                },
+            }
+        )
+    return rows
+
+
+async def _eligible_landlords(db: AsyncSession, properties: list[dict]) -> list[dict]:
+    landlord_ids = []
+    seen = set()
+    for row in properties:
+        landlord_id = row.get("landlord_id")
+        if landlord_id and landlord_id not in seen and row.get("can_propose_agreement"):
+            landlord_ids.append(landlord_id)
+            seen.add(landlord_id)
+    if not landlord_ids:
+        return []
+    people = {
+        person.id: person
+        for person in (await db.scalars(select(User).where(User.id.in_(landlord_ids)))).all()
+    }
+    result = []
+    for landlord_id in landlord_ids:
+        person = people.get(landlord_id)
+        if person:
+            result.append({**(public_person(person) or {}), "eligible": True})
+    return result
 
 
 @router.get("")
@@ -284,14 +361,18 @@ async def proposal_options(
     user: User = Depends(get_current_user),
     property_id: str | None = Query(default=None),
     agent_id: str | None = Query(default=None),
+    landlord_id: str | None = Query(default=None),
     conversation_id: str | None = Query(default=None),
 ):
-    """Prefill a landlord proposal from a listing, agent profile, or chat."""
+    """Prefill a landlord or agent proposal from a listing, profile, or chat."""
     response.headers["Cache-Control"] = "private, no-store"
-    if user.role != "landlord" or user.account_status != "active":
-        raise ForbiddenError("Only the landlord can assign their listing")
+    if user.role not in ("landlord", "agent") or user.account_status != "active":
+        raise ForbiddenError("Only landlords and agents can propose a management agreement")
     inferred_agent_id = agent_id
     inferred_property_id = property_id
+    inferred_landlord_id = landlord_id
+    if user.role == "agent":
+        inferred_agent_id = user.id
     if conversation_id:
         conv = await db.get(Conversation, conversation_id)
         if conv is None:
@@ -311,22 +392,54 @@ async def proposal_options(
             )
         )
         peer = await db.get(User, peer_id) if peer_id else None
-        if conv.context == "agreement" and peer and peer.role == "agent":
+        if conv.context == "agreement" and peer and peer.role == "agent" and user.role == "landlord":
             inferred_agent_id = inferred_agent_id or peer.id
+        if conv.context == "agreement" and peer and peer.role == "landlord" and user.role == "agent":
+            inferred_landlord_id = inferred_landlord_id or peer.id
         if conv.property_id:
             inferred_property_id = inferred_property_id or conv.property_id
     prop = None
     agreement = None
     if inferred_property_id:
         prop = await db.get(Property, inferred_property_id)
-        if not prop or prop.owner_user_id != user.id or prop.deleted_at or prop.status == "deleted":
-            raise NotFoundError("Listing unavailable")
+        if user.role == "landlord":
+            if not prop or prop.owner_user_id != user.id or prop.deleted_at or prop.status == "deleted":
+                raise NotFoundError("Listing unavailable")
+        else:
+            owner = await db.get(User, prop.owner_user_id) if prop else None
+            if (
+                not prop
+                or prop.deleted_at
+                or prop.status == "deleted"
+                or not owner
+                or owner.role != "landlord"
+                or owner.account_status != "active"
+            ):
+                raise NotFoundError("Listing unavailable")
+            inferred_landlord_id = inferred_landlord_id or owner.id
         agreement = await open_agreement(db, prop.id)
-    agent = await db.get(User, inferred_agent_id) if inferred_agent_id else None
-    if inferred_agent_id and (agent is None or agent.role != "agent"):
-        raise NotFoundError("Agent unavailable")
-    properties = await _landlord_open_properties(db, user.id)
-    agents = await _eligible_agents(db)
+    if user.role == "landlord":
+        agent = await db.get(User, inferred_agent_id) if inferred_agent_id else None
+        if inferred_agent_id and (agent is None or agent.role != "agent"):
+            raise NotFoundError("Agent unavailable")
+        properties = await _landlord_open_properties(db, user.id)
+        agents = await _eligible_agents(db)
+        landlords: list[dict] = []
+        landlord = None
+    else:
+        if not can_publish_agent(user):
+            raise ForbiddenError("Agent is not eligible to manage listings")
+        agent = user
+        landlord = await db.get(User, inferred_landlord_id) if inferred_landlord_id else None
+        if inferred_landlord_id and (
+            landlord is None or landlord.role != "landlord" or landlord.account_status != "active"
+        ):
+            raise NotFoundError("Landlord unavailable")
+        properties = await _agent_proposable_properties(
+            db, user, landlord_id=inferred_landlord_id
+        )
+        agents = [{**(public_person(user) or {}), "eligible": True}]
+        landlords = await _eligible_landlords(db, properties)
     # Opening the modal without a preselected listing/agent must not freeze
     # can_propose at false: the current landlord UI loads options once, then
     # lets the landlord pick from `properties` and `agents`.
@@ -334,17 +447,21 @@ async def proposal_options(
     selected_agent_ok = agent is None or can_publish_agent(agent)
     has_property_choice = any(row["can_propose_agreement"] for row in properties)
     has_agent_choice = any(row.get("eligible") for row in agents)
+    has_landlord_choice = user.role == "landlord" or any(row.get("eligible") for row in landlords)
     if prop and agent:
         can_propose = bool(selected_property_ok and selected_agent_ok)
     elif prop:
         can_propose = bool(selected_property_ok and has_agent_choice)
-    elif agent:
+    elif agent and user.role == "landlord":
         can_propose = bool(selected_agent_ok and has_property_choice)
     else:
-        can_propose = bool(has_property_choice and has_agent_choice)
+        can_propose = bool(has_property_choice and has_agent_choice and has_landlord_choice)
     return {
         "property_id": prop.id if prop else inferred_property_id,
         "agent_id": agent.id if agent else inferred_agent_id,
+        "landlord_id": (
+            user.id if user.role == "landlord" else (landlord.id if landlord else inferred_landlord_id)
+        ),
         "conversation_id": conversation_id,
         "defaults": {
             "commission": DEFAULT_COMMISSION,
@@ -362,6 +479,7 @@ async def proposal_options(
         "agent": None
         if agent is None
         else {**(public_person(agent) or {}), "eligible": can_publish_agent(agent)},
+        "landlord": None if landlord is None else public_person(landlord),
         "agreement": None
         if agreement is None
         else {
@@ -373,6 +491,7 @@ async def proposal_options(
         "can_propose": can_propose,
         "properties": properties,
         "agents": agents,
+        "landlords": landlords,
     }
 
 
@@ -391,12 +510,34 @@ async def propose(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    if user.role != "landlord" or user.account_status != "active":
-        raise ForbiddenError("Only the landlord can assign their listing")
+    if user.role not in ("landlord", "agent") or user.account_status != "active":
+        raise ForbiddenError("Only landlords and agents can propose a management agreement")
     prop = await db.get(Property, body.property_id, with_for_update=True)
-    agent = await db.get(User, body.agent_id)
-    if not prop or prop.owner_user_id != user.id or prop.deleted_at or prop.status == "deleted":
-        raise NotFoundError("Listing unavailable")
+    if user.role == "landlord":
+        if not body.agent_id:
+            raise ValidationAppError("agent_id is required")
+        agent = await db.get(User, body.agent_id)
+        landlord = user
+        if not prop or prop.owner_user_id != user.id or prop.deleted_at or prop.status == "deleted":
+            raise NotFoundError("Listing unavailable")
+    else:
+        if not can_publish_agent(user):
+            raise ForbiddenError("Agent is not eligible to manage listings")
+        if body.agent_id and body.agent_id != user.id:
+            raise ForbiddenError("Agents can only propose themselves")
+        agent = user
+        if not prop or prop.deleted_at or prop.status == "deleted":
+            raise NotFoundError("Listing unavailable")
+        landlord = await db.get(User, prop.owner_user_id)
+        if (
+            not landlord
+            or landlord.role != "landlord"
+            or landlord.account_status != "active"
+            or landlord.id == user.id
+        ):
+            raise NotFoundError("Listing unavailable")
+        if body.landlord_id and body.landlord_id != landlord.id:
+            raise ForbiddenError("landlord_id does not match this listing")
     if not agent or not can_publish_agent(agent):
         raise ForbiddenError("Agent is not eligible to manage listings")
     if body.conversation_id:
@@ -410,7 +551,7 @@ async def propose(
                 )
             )
         )
-        if members != {user.id, agent.id}:
+        if members != {landlord.id, agent.id}:
             raise ForbiddenError("Conversation does not match this landlord and agent")
     if prop.agent_user_id or await db.scalar(
         select(AgentAgreement.id).where(
@@ -419,7 +560,7 @@ async def propose(
     ):
         raise ConflictError("End the existing agreement or proposal first")
     a = AgentAgreement(
-        landlord_id=user.id,
+        landlord_id=landlord.id,
         agent_id=agent.id,
         property_id=prop.id,
         proposer_id=user.id,

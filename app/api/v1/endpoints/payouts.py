@@ -22,6 +22,7 @@ from app.core.security import verify_password
 from app.database.base import Base
 from app.database.session import get_db
 from app.models import User, Payment, Refund, RentPaymentRequest, Inspection, InspectionQuote, Notification
+from app.models.property import Property
 
 router = APIRouter(prefix="/payouts", tags=["Provider payouts"])
 class RedactResolve(logging.Filter):
@@ -325,11 +326,147 @@ def receipt(t):
                 created=t.created, last4=t.last4, payment=t.payment)
 
 
+async def _unrefunded_payment_ids(db, payment_ids: list[str]) -> set[str]:
+    if not payment_ids:
+        return set()
+    blocked = set(
+        await db.scalars(
+            select(Refund.payment_id).where(
+                Refund.payment_id.in_(payment_ids),
+                Refund.status.not_in(["failed", "cancelled"]),
+            )
+        )
+    )
+    return {pid for pid in payment_ids if pid not in blocked}
+
+
+async def agent_earnings_ledger(db, user) -> dict:
+    """Commission and pending payout rows for the signed-in provider.
+
+    Existing `/payouts/me` fields stay unchanged. Agents receive the extra
+    ledger; other provider roles get empty commission lists and payout totals
+    derived from their own transfer history.
+    """
+    empty = dict(
+        pending_payouts=[],
+        commission_ledger=[],
+        total_commission_earned=0,
+        pending_payout_total=0,
+        paid_out_total=0,
+    )
+    T = transfer_model()
+    transfers = list(await db.scalars(select(T).where(T.uid == user.id)))
+    paid_out_total = sum(t.amount for t in transfers if t.status == "success")
+    empty["paid_out_total"] = paid_out_total
+    if user.role != "agent":
+        pending = [
+            dict(
+                amount=t.amount,
+                status=t.status,
+                reference=t.ref,
+                payment_id=t.payment,
+                rental_id=None,
+                property_id=None,
+                property_title=None,
+                created_at=t.created,
+            )
+            for t in transfers
+            if t.status != "success"
+        ]
+        empty["pending_payouts"] = pending
+        empty["pending_payout_total"] = sum(item["amount"] for item in pending)
+        return empty
+
+    rents = list(
+        await db.scalars(
+            select(RentPaymentRequest)
+            .where(
+                RentPaymentRequest.management_agent_id == user.id,
+                RentPaymentRequest.status == "paid",
+                RentPaymentRequest.payment_id.is_not(None),
+            )
+            .order_by(RentPaymentRequest.created_at.desc())
+        )
+    )
+    payment_ids = [rent.payment_id for rent in rents if rent.payment_id]
+    payments = {
+        payment.id: payment
+        for payment in (
+            await db.scalars(select(Payment).where(Payment.id.in_(payment_ids)))
+        ).all()
+    } if payment_ids else {}
+    live_ids = await _unrefunded_payment_ids(db, payment_ids)
+    property_ids = {rent.property_id for rent in rents if rent.property_id}
+    properties = {
+        prop.id: prop
+        for prop in (
+            await db.scalars(select(Property).where(Property.id.in_(property_ids)))
+        ).all()
+    } if property_ids else {}
+    transfers_by_payment = {}
+    for transfer in transfers:
+        transfers_by_payment.setdefault(transfer.payment, transfer)
+
+    ledger = []
+    pending = []
+    total_earned = 0
+    pending_total = 0
+    for rent in rents:
+        payment = payments.get(rent.payment_id)
+        if not payment or payment.id not in live_ids or payment.status != "captured":
+            continue
+        commission = rent.management_commission
+        if commission is None:
+            commission = payment.management_commission or 0
+        transfer = transfers_by_payment.get(payment.id)
+        if transfer and transfer.status == "success":
+            status = "paid"
+        elif transfer:
+            status = transfer.status
+        else:
+            status = "awaiting_approval"
+        prop = properties.get(rent.property_id)
+        item = dict(
+            rental_id=rent.id,
+            payment_id=payment.id,
+            property_id=rent.property_id,
+            property_title=rent.property_title or (prop.title if prop else None),
+            rent_amount=rent.annual_rent,
+            agent_commission=commission,
+            status=status,
+            created_at=rent.created_at,
+        )
+        ledger.append(item)
+        total_earned += commission
+        if status != "paid":
+            pending_item = dict(
+                amount=commission,
+                status=status,
+                reference=transfer.ref if transfer else payment.provider_reference,
+                payment_id=payment.id,
+                rental_id=rent.id,
+                property_id=rent.property_id,
+                property_title=item["property_title"],
+                created_at=rent.paid_at or rent.created_at,
+            )
+            pending.append(pending_item)
+            pending_total += commission
+    return dict(
+        pending_payouts=pending,
+        commission_ledger=ledger,
+        total_commission_earned=total_earned,
+        pending_payout_total=pending_total,
+        paid_out_total=paid_out_total,
+    )
+
+
 @router.get("/me")
 async def mine(user=Depends(provider), db=Depends(get_db)):
     T, D = transfer_model(), destination_model()
     rows = await db.scalars(select(T).where(T.uid == user.id).order_by(T.created.desc()))
-    return dict(mode=payout_mode(), account=masked(await db.get(D, user.id)), history=[receipt(t) for t in rows])
+    payload = dict(mode=payout_mode(), account=masked(await db.get(D, user.id)), history=[receipt(t) for t in rows])
+    payload.update(await agent_earnings_ledger(db, user))
+    return payload
 
 
 async def eligible(db, p):

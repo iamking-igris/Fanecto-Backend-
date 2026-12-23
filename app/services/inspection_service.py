@@ -88,6 +88,42 @@ RESCHEDULE_PENDING = "pending"
 RESCHEDULE_ACCEPTED = "accepted"
 RESCHEDULE_NONE = "none"
 
+INSPECTION_LINKS = {
+    "agent": "/agent/inspections",
+    "landlord": "/landlord/inspections",
+    "inspector": "/inspector/inspections",
+    "student": "/inspections",
+    "seeker": "/inspections",
+    "admin": "/inspections",
+}
+
+
+def inspection_link_for_role(role: str | None) -> str:
+    return INSPECTION_LINKS.get(role or "", "/inspections")
+
+
+async def inspection_link_for_user(db: AsyncSession, user_id: str) -> str:
+    person = await db.get(User, user_id)
+    return inspection_link_for_role(person.role if person else None)
+
+
+async def add_inspection_notification(
+    db: AsyncSession,
+    *,
+    user_id: str,
+    title: str,
+    body: str,
+) -> None:
+    db.add(
+        Notification(
+            user_id=user_id,
+            title=title,
+            body=body,
+            kind="inspection",
+            link=await inspection_link_for_user(db, user_id),
+        )
+    )
+
 
 async def start_inspection_inquiry(
     db: AsyncSession,
@@ -141,14 +177,11 @@ async def start_inspection_inquiry(
         fee_total=0,
     )
     db.add(inspection)
-    db.add(
-        Notification(
-            user_id=inspector.id,
-            title="New inspection request",
-            body="A seeker asked you to inspect a listing. Send a quote with the fee and transport cost.",
-            kind="inspection",
-            link="/inspector/inspections",
-        )
+    await add_inspection_notification(
+        db,
+        user_id=inspector.id,
+        title="New inspection request",
+        body="A seeker asked you to inspect a listing. Send a quote with the fee and transport cost.",
     )
     await db.flush()
     from app.services.realtime import queue_event
@@ -221,14 +254,11 @@ async def create_quote(
     )
     db.add(quote)
     inspection.status = "payment_pending" if inspection.status == "requested" else inspection.status
-    db.add(
-        Notification(
-            user_id=inspection.seeker_id,
-            title="Inspection quote received",
-            body="An inspector sent a quote for your inspection request.",
-            kind="inspection",
-            link="/inspections",
-        )
+    await add_inspection_notification(
+        db,
+        user_id=inspection.seeker_id,
+        title="Inspection quote received",
+        body="An inspector sent a quote for your inspection request.",
     )
     await db.flush()
     await queue_inspection_updated(db, inspection)
@@ -272,14 +302,11 @@ async def respond_quote(
         inspection.payout_status = "not_applicable"
     else:
         raise ValidationAppError("action must be accept or decline")
-    db.add(
-        Notification(
-            user_id=inspection.inspector_id,
-            title="Quote accepted" if action == "accept" else "Quote declined",
-            body=f"The seeker responded to your inspection quote with: {action}.",
-            kind="inspection",
-            link="/inspections",
-        )
+    await add_inspection_notification(
+        db,
+        user_id=inspection.inspector_id,
+        title="Quote accepted" if action == "accept" else "Quote declined",
+        body=f"The seeker responded to your inspection quote with: {action}.",
     )
     await db.flush()
     await queue_inspection_updated(db, inspection)
@@ -365,35 +392,26 @@ async def decide_access(
     if decision == "approve":
         clear_pending_reschedule(inspection)
     db.add(auth)
-    db.add(
-        Notification(
-            user_id=inspection.inspector_id,
-            title=f"Property access decision: {decision}",
-            body="The property owner responded to the inspection access request.",
-            kind="inspection",
-            link="/inspections",
-        )
+    await add_inspection_notification(
+        db,
+        user_id=inspection.inspector_id,
+        title=f"Property access decision: {decision}",
+        body="The property owner responded to the inspection access request.",
     )
     if decision == "decline":
-        db.add(
-            Notification(
-                user_id=inspection.seeker_id,
-                title=("Inspection refunded — access declined" if payment and payment.provider == "mock" else "Inspection refund requested — access declined"),
-                body="Property access was declined; your inspection payment is being refunded.",
-                kind="inspection",
-                link="/inspections",
-            )
+        await add_inspection_notification(
+            db,
+            user_id=inspection.seeker_id,
+            title=("Inspection refunded — access declined" if payment and payment.provider == "mock" else "Inspection refund requested — access declined"),
+            body="Property access was declined; your inspection payment is being refunded.",
         )
         clear_pending_reschedule(inspection)
     elif decision == "approve":
-        db.add(
-            Notification(
-                user_id=inspection.seeker_id,
-                title="Property access approved",
-                body="The property owner approved access for your inspection.",
-                kind="inspection",
-                link="/inspections",
-            )
+        await add_inspection_notification(
+            db,
+            user_id=inspection.seeker_id,
+            title="Property access approved",
+            body="The property owner approved access for your inspection.",
         )
     await db.flush()
     await queue_inspection_updated(db, inspection)
@@ -437,14 +455,11 @@ async def submit_report(
     inspection.status = "report_ready"
     inspection.completed_at = datetime.now(timezone.utc)
     inspection.payout_status = "eligible"
-    db.add(
-        Notification(
-            user_id=inspection.seeker_id,
-            title="Inspection report ready",
-            body="The inspector submitted the report for your inspection.",
-            kind="inspection",
-            link="/inspections",
-        )
+    await add_inspection_notification(
+        db,
+        user_id=inspection.seeker_id,
+        title="Inspection report ready",
+        body="The inspector submitted the report for your inspection.",
     )
     await db.flush()
     await queue_inspection_updated(db, inspection)
@@ -558,14 +573,11 @@ async def cancel_inspection(
         else ""
     )
     for user_id in recipients:
-        db.add(
-            Notification(
-                user_id=user_id,
-                title="Inspection cancelled",
-                body=f"The inspection was cancelled.{refund_note}",
-                kind="inspection",
-                link="/inspections",
-            )
+        await add_inspection_notification(
+            db,
+            user_id=user_id,
+            title="Inspection cancelled",
+            body=f"The inspection was cancelled.{refund_note}",
         )
     await db.flush()
     await queue_inspection_updated(db, inspection)
@@ -710,14 +722,11 @@ async def _notify_inspection_participants(
     recipients = await inspection_audience(db, inspection)
     recipients.discard(actor_id)
     for recipient_id in recipients:
-        db.add(
-            Notification(
-                user_id=recipient_id,
-                title=title,
-                body=body,
-                kind="inspection",
-                link="/inspections",
-            )
+        await add_inspection_notification(
+            db,
+            user_id=recipient_id,
+            title=title,
+            body=body,
         )
 
 

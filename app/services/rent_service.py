@@ -189,8 +189,11 @@ async def create_rent_request(db: AsyncSession, *, user: User, body):
             req.management_agent_id = agreement.agent_id
             req.management_commission = amount * agreement.commission_value // 100
         else:
-            # Existing manually assigned properties retain their legacy review flow.
-            req.management_commission = None
+            # Older listings may have a manually assigned agent and no frozen
+            # commission. Keep that agent on the rental and default commission
+            # to 0 so payout review can still split with an explicit amount.
+            req.management_agent_id = prop.agent_user_id
+            req.management_commission = 0
     req.property_title = prop.title
     req.provider_name, req.tenant_name = user.display_name, tenant.display_name
     db.add(req)
@@ -303,8 +306,14 @@ async def capture(db, req, prop, mode):
     payment = Payment(
         id=str(uuid.uuid4()), kind="rental", payer_id=req.to_user_id,
         rental_owner_id=prop.owner_user_id if accepted else None,
-        rental_agent_id=(req.management_agent_id if req.management_commission is not None
-                         else prop.agent_user_id) if accepted else None,
+        rental_agent_id=(
+            req.management_agent_id
+            or (
+                prop.agent_user_id
+                if prop.agent_user_id and prop.agent_user_id != prop.owner_user_id
+                else None
+            )
+        ) if accepted else None,
         management_commission=req.management_commission if accepted else None,
         amount=req.total_payable, status="captured" if accepted else "review_required",
         provider=mode, provider_reference=req.checkout_reference,
