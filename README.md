@@ -25,8 +25,8 @@ uvicorn app.main:app --reload --port 8000
 | Auth (register/login/JWT) | Ready |
 | Google OAuth | Scaffold — fill `GOOGLE_*` |
 | Properties | Ready |
-| Inspections (request→quote→pay→access→report) | Ready |
-| Messages (rental chat on published listings; inspection and roommate gates) | Ready |
+| Inspections (request→quote→pay→access→reschedule→report) | Ready |
+| Messages (rental chat on published listings; inspection, landlord–inspector, and roommate gates) | Ready |
 | Roommates (₦3,000 fee) | Ready |
 | Rent payment requests | Ready |
 | Notifications / support | Ready |
@@ -117,6 +117,20 @@ After connect the socket receives `{"type":"connected","payload":{"user_id":"...
 `GET /api/v1/notifications/summary` and `GET /api/v1/badges` return `{unread_messages, unread_notifications, pending_agreements, pending_inspections}` for the signed-in user.
 
 Inspector booking accepts the directory `id` / `user_id` (the same canonical user id). `POST /api/v1/inspections/requests` also accepts `user_id` or `inspector_profile_id` as aliases of `inspector_id`.
+
+## Inspection reschedule and landlord–inspector chat
+
+Paid inspections that are awaiting property authorization, confirmed, or scheduled can collect a new time without cancelling the booking.
+
+- `POST /api/v1/inspections/{id}/suggest-time` — landlord, managing agent, inspector, or student. Body: `suggested_scheduled_at`, or `suggested_date` + `suggested_time`, plus optional `note` / `reason`.
+- `POST /api/v1/inspections/{id}/access` with `decision=suggest_time` still works and now stores the same suggestion fields.
+- `POST /api/v1/inspections/{id}/accept-suggested-time` — the other side accepts. The inspection `scheduled_at` updates. If the inspection was still awaiting property authorization and the suggestion (or the acceptor) is the landlord or managing agent, status becomes `confirmed` and `property_authorization_status` becomes `approved`.
+- Inspection detail and `/inspections/mine` include `suggested_scheduled_at`, `suggested_date`, `suggested_time`, `suggested_by_role`, `suggested_note`, `reschedule_status`, `can_suggest_time`, `can_accept_suggested_time`, `can_chat_inspector`, and `inspector_conversation_id`.
+- Cancelling while authorization is still pending or a time is only suggested still records a full refund.
+
+`POST /api/v1/inspections/{id}/chat-inspector` lets the landlord or managing agent open or reuse a dedicated chat with the assigned inspector. Optional `message` is sent on that call. Repeating the call returns the same conversation. Both parties see it in `GET /api/v1/messages/conversations` and can send messages on the existing conversation endpoints.
+
+Apply Alembic revision `c8f2a91d04e7` before serving this version against PostgreSQL.
 
 ## Tests
 
