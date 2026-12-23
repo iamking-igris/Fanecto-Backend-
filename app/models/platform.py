@@ -17,7 +17,7 @@ class Notification(Base):
     __tablename__ = "notifications"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
-    user_id: Mapped[str] = mapped_column(String(36), index=True)
+    user_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
     title: Mapped[str] = mapped_column(String(200), nullable=False)
     body: Mapped[str] = mapped_column(Text, nullable=False)
     kind: Mapped[str] = mapped_column(String(64), default="general")
@@ -32,8 +32,8 @@ class Review(Base):
     work_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
-    author_id: Mapped[str] = mapped_column(String(36), index=True)
-    target_user_id: Mapped[str] = mapped_column(String(36), index=True)
+    author_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
+    target_user_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
     target_role: Mapped[str] = mapped_column(String(32))  # landlord|agent|inspector
     inspection_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
     rating: Mapped[int] = mapped_column(Integer, nullable=False)
@@ -46,12 +46,14 @@ class SupportTicket(Base):
     __tablename__ = "support_tickets"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
-    user_id: Mapped[str] = mapped_column(String(36), index=True)
+    user_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
     category: Mapped[str] = mapped_column(String(64), nullable=False)
     subject: Mapped[str] = mapped_column(String(200), nullable=False)
     description: Mapped[str] = mapped_column(Text, nullable=False)
     related_ref: Mapped[str | None] = mapped_column(String(128), nullable=True)
     status: Mapped[str] = mapped_column(String(32), default="submitted")
+    conversation_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
+    last_reply_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
@@ -73,8 +75,8 @@ class AgentAgreement(Base):
     __tablename__ = "agent_agreements"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
-    landlord_id: Mapped[str] = mapped_column(String(36), index=True)
-    agent_id: Mapped[str] = mapped_column(String(36), index=True)
+    landlord_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
+    agent_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
     property_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
     proposer_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     version: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
@@ -93,8 +95,8 @@ class RentPaymentRequest(Base):
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
     property_id: Mapped[str] = mapped_column(String(36), index=True)
-    from_user_id: Mapped[str] = mapped_column(String(36), index=True)
-    to_user_id: Mapped[str] = mapped_column(String(36), index=True)
+    from_user_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
+    to_user_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
     annual_rent: Mapped[int] = mapped_column(Integer, nullable=False)
     fanecto_fee: Mapped[int] = mapped_column(Integer, nullable=False)
     total_payable: Mapped[int] = mapped_column(Integer, nullable=False)

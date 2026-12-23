@@ -18,8 +18,8 @@ class Inspection(Base):
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
     property_id: Mapped[str] = mapped_column(ForeignKey("properties.id"), index=True)
-    seeker_id: Mapped[str] = mapped_column(String(36), index=True)
-    inspector_id: Mapped[str] = mapped_column(String(36), index=True)
+    seeker_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
+    inspector_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
     status: Mapped[str] = mapped_column(String(64), default="requested", index=True)
     fee_total: Mapped[int] = mapped_column(Integer, default=0)  # NGN after paid quote
     scheduled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

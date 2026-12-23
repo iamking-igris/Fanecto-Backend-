@@ -135,7 +135,7 @@ class MessageOut(BaseModel):
 def _message_out(msg: Message, metadata: dict | None = None) -> dict:
     payload = json.loads(msg.body) if msg.kind == "attachment" else {"body": msg.body, "attachments": []}
     return {
-        "id": msg.id, "conversation_id": msg.conversation_id, "sender_id": msg.sender_id,
+        "id": msg.id, "conversation_id": msg.conversation_id, "sender_id": msg.sender_id or "",
         "body": payload["body"], "kind": msg.kind, "created_at": msg.created_at,
         "attachments": payload["attachments"], "quote_id": msg.quote_id,
         **(metadata or {}),
@@ -229,7 +229,7 @@ async def post_message(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    if not await messaging_service._user_in_conversation(db, conversation_id, user.id):
+    if not await messaging_service.ensure_conversation_access(db, user=user, conversation_id=conversation_id):
         raise ForbiddenError("Not a participant in this conversation")
     if not body.attachments:
         msg = await messaging_service.send_message(
@@ -268,7 +268,7 @@ async def attachment_url(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    if not await messaging_service._user_in_conversation(db, conversation_id, user.id):
+    if not await messaging_service.ensure_conversation_access(db, user=user, conversation_id=conversation_id):
         raise ForbiddenError("Not a participant in this conversation")
     msg = await db.get(Message, message_id)
     if msg is None or msg.conversation_id != conversation_id or msg.kind != "attachment":
@@ -299,7 +299,7 @@ async def pin_message(conversation_id: str, message_id: str, body: PinInput,
 @router.get("/conversations/{conversation_id}/messages/{message_id}", response_model=MessageOut)
 async def get_message(conversation_id: str, message_id: str,
                       db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
-    if not await messaging_service._user_in_conversation(db, conversation_id, user.id):
+    if not await messaging_service.ensure_conversation_access(db, user=user, conversation_id=conversation_id):
         raise ForbiddenError("Not a participant in this conversation")
     msg = await messaging_service.require_message(db, conversation_id, message_id)
     metadata = await messaging_service.message_metadata(db, user=user, messages=[msg])

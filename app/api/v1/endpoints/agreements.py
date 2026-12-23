@@ -610,7 +610,8 @@ async def decide(
     a = await db.get(AgentAgreement, agreement_id, with_for_update=True)
     if not a or not a.property_id:
         raise NotFoundError("Agreement not found")
-    require_participant(user, a)
+    if not (user.role == "admin" and body.action == "end"):
+        require_participant(user, a)
     if a.version != body.version:
         raise ConflictError("The terms changed. Refresh and review them.")
     prop = await db.get(Property, a.property_id, with_for_update=True)

@@ -32,7 +32,7 @@ class Property(Base):
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
-    owner_user_id: Mapped[str] = mapped_column(String(36), index=True, nullable=False)
+    owner_user_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
     agent_user_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
     title: Mapped[str] = mapped_column(String(300), nullable=False)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)

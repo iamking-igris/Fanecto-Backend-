@@ -31,6 +31,14 @@ async def _user_in_conversation(db: AsyncSession, conversation_id: str, user_id:
     return r.scalar_one_or_none() is not None
 
 
+async def ensure_conversation_access(db: AsyncSession, *, user: User, conversation_id: str) -> bool:
+    if await _user_in_conversation(db, conversation_id, user.id):
+        return True
+    from app.services.admin_support import ensure_admin_support_access
+
+    return await ensure_admin_support_access(db, user, conversation_id)
+
+
 async def ensure_inspection_conversation(
     db: AsyncSession,
     *,
@@ -595,6 +603,19 @@ async def conversation_views(
         people = participant_cards.get(conv.id, [])
         others = [person for person in people if person["id"] != user.id]
         counterpart = others[0] if len(others) == 1 else None
+        names = dict(participant_names.get(conv.id, {}))
+        if conv.context == "support":
+            from app.services.admin_support import SUPPORT_DISPLAY_NAME, support_counterpart_card
+
+            if user.role == "admin":
+                counterpart = next((person for person in others if person.get("role") != "admin"), counterpart)
+            else:
+                support_card = support_counterpart_card()
+                counterpart = support_card
+                for person in people:
+                    if person["id"] != user.id:
+                        names[person["id"]] = SUPPORT_DISPLAY_NAME
+                        person["display_name"] = SUPPORT_DISPLAY_NAME
         last = latest.get(conv.id)
         last_payload = None
         if last is not None:
@@ -612,7 +633,7 @@ async def conversation_views(
                 "participant_ids": participants.get(conv.id, []),
                 "participants": people,
                 "participant_profiles": participant_profiles.get(conv.id, {}),
-                "participant_names": participant_names.get(conv.id, {}),
+                "participant_names": names,
                 "counterpart": counterpart,
                 "other_user": counterpart,
                 "unread_count": unread.get(conv.id, 0),
@@ -639,7 +660,16 @@ async def mark_conversation_read(
     )
     participant = result.scalar_one_or_none()
     if participant is None:
-        raise ForbiddenError("Not a participant in this conversation")
+        if not await ensure_conversation_access(db, user=user, conversation_id=conversation_id):
+            raise ForbiddenError("Not a participant in this conversation")
+        participant = await db.scalar(
+            select(ConversationParticipant).where(
+                ConversationParticipant.conversation_id == conversation_id,
+                ConversationParticipant.user_id == user.id,
+            )
+        )
+        if participant is None:
+            raise ForbiddenError("Not a participant in this conversation")
     # Same clock as message.created_at (server now()), so the unread comparison
     # stays consistent on SQLite and PostgreSQL.
     stamp = func.now()
@@ -677,7 +707,16 @@ async def list_conversations(db: AsyncSession, *, user: User) -> list[Conversati
     part = await db.execute(
         select(ConversationParticipant.conversation_id).where(ConversationParticipant.user_id == user.id)
     )
-    ids = [row[0] for row in part.all()]
+    ids = {row[0] for row in part.all()}
+    if user.role == "admin":
+        support_ids = await db.scalars(select(Conversation.id).where(Conversation.context == "support"))
+        ids.update(support_ids.all())
+        from app.services.admin_support import add_participant
+
+        for conv_id in ids:
+            conv = await db.get(Conversation, conv_id)
+            if conv is not None and conv.context == "support":
+                await add_participant(db, conv_id, user.id)
     if not ids:
         return []
     result = await db.execute(
@@ -687,7 +726,7 @@ async def list_conversations(db: AsyncSession, *, user: User) -> list[Conversati
 
 
 async def require_open_conversation(db: AsyncSession, *, user: User, conversation_id: str) -> Conversation:
-    if not await _user_in_conversation(db, conversation_id, user.id):
+    if not await ensure_conversation_access(db, user=user, conversation_id=conversation_id):
         raise ForbiddenError("Not a participant in this conversation")
 
     conv = await db.get(Conversation, conversation_id)
@@ -769,6 +808,13 @@ async def send_message(db: AsyncSession, *, user: User, conversation_id: str, bo
         "conversation.updated",
         {"id": conversation_id, **live},
     )
+    if conv.context == "support":
+        from app.services.admin_support import notify_support_message
+
+        preview = body
+        if kind == "attachment":
+            preview = json.loads(body).get("body") or "Attachment"
+        await notify_support_message(db, sender=user, conversation_id=conversation_id, body=preview)
     return msg
 
 
@@ -779,7 +825,7 @@ async def list_messages(
     conversation_id: str,
     limit: int = 50,
 ) -> list[Message]:
-    if not await _user_in_conversation(db, conversation_id, user.id):
+    if not await ensure_conversation_access(db, user=user, conversation_id=conversation_id):
         raise ForbiddenError("Not a participant in this conversation")
     result = await db.execute(
         select(Message)

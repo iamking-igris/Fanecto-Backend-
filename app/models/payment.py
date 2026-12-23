@@ -18,7 +18,7 @@ class Payment(Base):
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
     kind: Mapped[str] = mapped_column(String(32), nullable=False, index=True)  # rental|inspection|roommate
-    payer_id: Mapped[str] = mapped_column(String(36), index=True)
+    payer_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
     amount: Mapped[int] = mapped_column(Integer, nullable=False)  # NGN
     currency: Mapped[str] = mapped_column(String(8), default="NGN")
     status: Mapped[str] = mapped_column(String(32), default="initiated", index=True)
@@ -59,7 +59,7 @@ class PayoutAccount(Base):
     __tablename__ = "payout_accounts"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
-    user_id: Mapped[str] = mapped_column(String(36), index=True, unique=True)
+    user_id: Mapped[str | None] = mapped_column(String(36), index=True, unique=True, nullable=True)
     bank_name: Mapped[str] = mapped_column(String(128), nullable=False)
     account_number: Mapped[str] = mapped_column(String(32), nullable=False)
     account_name: Mapped[str] = mapped_column(String(200), nullable=False)

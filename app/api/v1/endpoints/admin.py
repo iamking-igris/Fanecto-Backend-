@@ -158,8 +158,12 @@ def controls(kind, item):
             return {"award": ("fanecto_verified", True)}
     if kind in ("users", "agents", "suspended") and item.role != "admin":
         if item.account_status == "active":
-            return {"suspend": ("account_status", "suspended"), "restrict": ("account_status", "restricted")}
-        if item.account_status in ("suspended", "restricted"):
+            return {
+                "suspend": ("account_status", "suspended"),
+                "restrict": ("account_status", "restricted"),
+                "ban": ("account_status", "banned"),
+            }
+        if item.account_status in ("suspended", "restricted", "banned"):
             return {"restore access": ("account_status", "active")}
     if kind == "identity" and item.verification_status == "pending":
         return {"reject": ("verification_status", "rejected"), **({"approve": ("verification_status", "verified")} if item.identity_document_object_key else {})}
@@ -364,3 +368,199 @@ async def identity_document(uid: str, db: AsyncSession = Depends(get_db), admin:
     payload = await _access_payload(parsed)
     db.add(AuditLog(actor_id=admin.id, action="identity.document.view", target=uid))
     return {"url": payload["url"]}
+
+
+from app.services import admin_metrics, admin_moderation, admin_support
+
+
+class UserPatchBody(BaseModel):
+    display_name: str | None = None
+    role: str | None = None
+    account_status: str | None = None
+    verification_status: str | None = None
+    fanecto_verified: bool | None = None
+
+
+class SuspendBody(BaseModel):
+    reason: str
+    duration_hours: int | None = None
+
+
+class BanBody(BaseModel):
+    reason: str
+
+
+class RestoreBody(BaseModel):
+    reason: str | None = None
+
+
+class AdminCreateBody(BaseModel):
+    email: str
+    password: str = Field(min_length=10, max_length=128)
+    display_name: str = Field(min_length=1, max_length=200)
+
+
+class AdminMessageBody(BaseModel):
+    body: str = Field(min_length=1, max_length=5000)
+    support_ticket_id: str | None = None
+
+
+class SupportReplyBody(BaseModel):
+    body: str = Field(min_length=1, max_length=5000)
+    status: str | None = None
+
+
+@router.get("/overview")
+async def overview(
+    range: str = Query(default="30d"),
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(require_roles("admin")),
+):
+    return await admin_metrics.overview(db, user=admin, range_key=range)
+
+
+@router.get("/analytics")
+async def analytics(
+    range: str = Query(default="30d"),
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(require_roles("admin")),
+):
+    return await admin_metrics.analytics(db, user=admin, range_key=range)
+
+
+@router.get("/revenue")
+async def revenue(
+    range: str = Query(default="30d"),
+    include_test: bool = Query(default=True),
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(require_roles("admin")),
+):
+    return await admin_metrics.revenue(db, user=admin, range_key=range, include_test=include_test)
+
+
+@router.get("/users/{user_id}")
+async def user_profile(
+    user_id: str,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(require_roles("admin")),
+):
+    return await admin_moderation.user_profile(db, admin=admin, user_id=user_id)
+
+
+@router.patch("/users/{user_id}")
+async def patch_user(
+    user_id: str,
+    body: UserPatchBody,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(require_roles("admin")),
+):
+    return await admin_moderation.patch_user(
+        db, admin=admin, user_id=user_id, updates=body.model_dump(exclude_unset=True)
+    )
+
+
+@router.post("/users/{user_id}/suspend")
+async def suspend_user(
+    user_id: str,
+    body: SuspendBody,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(require_roles("admin")),
+):
+    return await admin_moderation.suspend_user(
+        db, admin=admin, user_id=user_id, reason=body.reason, duration_hours=body.duration_hours
+    )
+
+
+@router.post("/users/{user_id}/ban")
+async def ban_user(
+    user_id: str,
+    body: BanBody,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(require_roles("admin")),
+):
+    return await admin_moderation.ban_user(db, admin=admin, user_id=user_id, reason=body.reason)
+
+
+@router.post("/users/{user_id}/restore")
+async def restore_user(
+    user_id: str,
+    body: RestoreBody | None = None,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(require_roles("admin")),
+):
+    return await admin_moderation.restore_user(
+        db, admin=admin, user_id=user_id, reason=body.reason if body else None
+    )
+
+
+@router.delete("/users/{user_id}")
+async def delete_user(
+    user_id: str,
+    confirm: str | None = Query(default=None),
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(require_roles("admin")),
+):
+    return await admin_moderation.hard_delete_user(db, admin=admin, user_id=user_id, confirm=confirm)
+
+
+@router.post("/users/{user_id}/message")
+async def message_user(
+    user_id: str,
+    body: AdminMessageBody,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(require_roles("admin")),
+):
+    return await admin_support.send_admin_message(
+        db, admin=admin, user_id=user_id, body=body.body, support_ticket_id=body.support_ticket_id
+    )
+
+
+@router.get("/admins")
+async def list_admins(
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(require_roles("admin")),
+):
+    return await admin_moderation.list_admins(db, admin=admin)
+
+
+@router.post("/admins")
+async def create_admin(
+    body: AdminCreateBody,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(require_roles("admin")),
+):
+    return await admin_moderation.create_admin(
+        db, admin=admin, email=body.email, password=body.password, display_name=body.display_name
+    )
+
+
+@router.post("/admins/{admin_id}/revoke")
+async def revoke_admin(
+    admin_id: str,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(require_roles("admin")),
+):
+    return await admin_moderation.revoke_admin(db, admin=admin, admin_id=admin_id)
+
+
+@router.get("/support")
+async def list_support(
+    status: str = Query(default=""),
+    q: str = Query(default=""),
+    page: int = Query(default=0, ge=0),
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(require_roles("admin")),
+):
+    return await admin_support.list_tickets(db, admin=admin, status=status, q=q, page=page)
+
+
+@router.post("/support/{ticket_id}/reply")
+async def reply_support(
+    ticket_id: str,
+    body: SupportReplyBody,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(require_roles("admin")),
+):
+    return await admin_support.reply_to_ticket(
+        db, admin=admin, ticket_id=ticket_id, body=body.body, status=body.status
+    )
