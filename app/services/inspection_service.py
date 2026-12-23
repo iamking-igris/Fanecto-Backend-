@@ -22,6 +22,32 @@ from app.services.inspection_finance import calculate_inspection_fees
 from app.services.inspection_refunds import captured_inspection_payment, record_full_refund
 import uuid
 
+from app.services.realtime import queue_event
+
+
+async def inspection_audience(db: AsyncSession, inspection: Inspection) -> set[str]:
+    ids = {inspection.seeker_id, inspection.inspector_id}
+    prop = await db.get(Property, inspection.property_id)
+    if prop:
+        ids.add(prop.owner_user_id)
+        if prop.agent_user_id:
+            ids.add(prop.agent_user_id)
+    return {uid for uid in ids if uid}
+
+
+async def queue_inspection_updated(db: AsyncSession, inspection: Inspection) -> None:
+    queue_event(
+        db,
+        await inspection_audience(db, inspection),
+        "inspection.updated",
+        {
+            "id": inspection.id,
+            "status": inspection.status,
+            "property_id": inspection.property_id,
+            "property_authorization_status": inspection.property_authorization_status,
+        },
+    )
+
 
 OPEN_INSPECTION_BLOCK = {
     "cancelled",
@@ -66,9 +92,12 @@ async def start_inspection_inquiry(
     if not prop or prop.status not in {"published", "reserved"}:
         raise NotFoundError("Property not available")
 
-    inspector = await db.get(User, inspector_id)
-    if not inspector or inspector.role != Role.INSPECTOR.value or inspector.account_status != "active":
+    from app.services.inspector_directory import resolve_inspector
+
+    inspector = await resolve_inspector(db, inspector_id)
+    if inspector is None:
         raise NotFoundError("Inspector not found")
+    inspector_id = inspector.id
     if not inspector.inspector_activated and user.role != "admin":
         # Allow inactive in early phases only if product later tightens — still record for ops
         pass
@@ -101,7 +130,27 @@ async def start_inspection_inquiry(
         fee_total=0,
     )
     db.add(inspection)
+    db.add(
+        Notification(
+            user_id=inspector.id,
+            title="New inspection request",
+            body="A seeker asked you to inspect a listing. Send a quote with the fee and transport cost.",
+            kind="inspection",
+            link="/inspector/inspections",
+        )
+    )
     await db.flush()
+    from app.services.realtime import queue_event
+
+    audience = {user.id, inspector.id, prop.owner_user_id}
+    if prop.agent_user_id:
+        audience.add(prop.agent_user_id)
+    queue_event(
+        db,
+        audience,
+        "inspection.updated",
+        {"id": inspection.id, "status": inspection.status, "property_id": inspection.property_id},
+    )
     return inspection
 
 
@@ -171,6 +220,7 @@ async def create_quote(
         )
     )
     await db.flush()
+    await queue_inspection_updated(db, inspection)
     return quote
 
 
@@ -221,6 +271,7 @@ async def respond_quote(
         )
     )
     await db.flush()
+    await queue_inspection_updated(db, inspection)
     return quote
 
 
@@ -314,6 +365,7 @@ async def decide_access(
             )
         )
     await db.flush()
+    await queue_inspection_updated(db, inspection)
     return inspection
 
 
@@ -364,6 +416,7 @@ async def submit_report(
         )
     )
     await db.flush()
+    await queue_inspection_updated(db, inspection)
     return report
 
 
@@ -483,6 +536,7 @@ async def cancel_inspection(
             )
         )
     await db.flush()
+    await queue_inspection_updated(db, inspection)
     return inspection
 
 

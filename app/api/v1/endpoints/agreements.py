@@ -92,6 +92,47 @@ async def serialize(db, a):
     )
 
 
+async def serialize_many(db, rows):
+    if not rows:
+        return []
+    user_ids = {uid for a in rows for uid in (a.landlord_id, a.agent_id) if uid}
+    property_ids = {a.property_id for a in rows if a.property_id}
+    people = {
+        person.id: person
+        for person in (await db.scalars(select(User).where(User.id.in_(user_ids)))).all()
+    } if user_ids else {}
+    properties = {
+        prop.id: prop
+        for prop in (await db.scalars(select(Property).where(Property.id.in_(property_ids)))).all()
+    } if property_ids else {}
+    result = []
+    for a in rows:
+        owner = people.get(a.landlord_id)
+        agent = people.get(a.agent_id)
+        prop = properties.get(a.property_id) if a.property_id else None
+        result.append(
+            dict(
+                id=a.id,
+                landlord_id=a.landlord_id,
+                agent_id=a.agent_id,
+                landlord_name=owner.display_name if owner else "Landlord",
+                agent_name=agent.display_name if agent else "Agent",
+                property_id=a.property_id,
+                property_title=prop.title if prop else "Unavailable listing",
+                proposer_id=a.proposer_id,
+                version=a.version,
+                status=a.status,
+                commission=a.commission_value,
+                responsibilities=a.note or "",
+                history=json.loads(a.history_json or "[]"),
+                landlord=public_person(owner),
+                agent=public_person(agent),
+                can_end=a.status in ("pending", "active"),
+            )
+        )
+    return result
+
+
 def record(db, a, user, action):
     history = json.loads(a.history_json or "[]")
     history.append(
@@ -222,8 +263,8 @@ async def agreements(
     q = select(AgentAgreement).where(AgentAgreement.property_id.is_not(None))
     if user.role != "admin":
         q = q.where(or_(AgentAgreement.landlord_id == user.id, AgentAgreement.agent_id == user.id))
-    rows = await db.scalars(q.order_by(AgentAgreement.created_at.desc()))
-    return [await serialize(db, a) for a in rows]
+    rows = list(await db.scalars(q.order_by(AgentAgreement.created_at.desc())))
+    return await serialize_many(db, rows)
 
 
 @router.get("/defaults")
@@ -390,6 +431,14 @@ async def propose(
     db.add(a)
     await db.flush()
     record(db, a, user, "proposed")
+    from app.services.realtime import queue_event
+
+    queue_event(
+        db,
+        [a.landlord_id, a.agent_id],
+        "agreement.updated",
+        {"id": a.id, "status": a.status, "property_id": a.property_id, "version": a.version},
+    )
     payload = await serialize(db, a)
     if body.conversation_id:
         payload["conversation_id"] = body.conversation_id
@@ -460,4 +509,12 @@ async def decide(
     a.version += 1
     record(db, a, user, body.action)
     await db.flush()
+    from app.services.realtime import queue_event
+
+    queue_event(
+        db,
+        [a.landlord_id, a.agent_id],
+        "agreement.updated",
+        {"id": a.id, "status": a.status, "property_id": a.property_id, "version": a.version},
+    )
     return await serialize(db, a)

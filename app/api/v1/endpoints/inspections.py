@@ -158,6 +158,7 @@ async def decline_inquiry(inspection_id: str, db: AsyncSession = Depends(get_db)
                         body="The inspector cannot take this request. You can choose another inspector.",
                         kind="inspection", link="/inspections"))
     await db.flush()
+    await inspection_service.queue_inspection_updated(db, job)
     return await inspection_public(db, job)
 
 
@@ -173,6 +174,7 @@ async def start_visit(inspection_id: str, db: AsyncSession = Depends(get_db),
         raise ConflictError("The inspection must be paid and property access approved")
     job.status = "in_progress"
     await db.flush()
+    await inspection_service.queue_inspection_updated(db, job)
     return await inspection_public(db, job)
 
 
@@ -182,8 +184,11 @@ async def request_inspection(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(require_roles("student", "seeker")),
 ) -> InspectionPublic:
+    inspector_id = body.resolved_inspector_id()
+    if not inspector_id:
+        raise NotFoundError("Inspector not found")
     insp = await inspection_service.start_inspection_inquiry(
-        db, user=user, property_id=body.property_id, inspector_id=body.inspector_id
+        db, user=user, property_id=body.property_id, inspector_id=inspector_id
     )
     return await inspection_public(db, insp)
 

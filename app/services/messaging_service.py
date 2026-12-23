@@ -127,18 +127,34 @@ async def open_rental_conversation(
     db.add(ConversationParticipant(conversation_id=conv.id, user_id=user.id))
     db.add(ConversationParticipant(conversation_id=conv.id, user_id=manager_id))
     greeting = (body or "").strip()
+    greeting_message = None
     if greeting:
         await db.flush()
         await screen(db, user, conv, greeting)
-        db.add(
-            Message(
-                conversation_id=conv.id,
-                sender_id=user.id,
-                body=greeting,
-                kind="text",
-            )
+        greeting_message = Message(
+            conversation_id=conv.id,
+            sender_id=user.id,
+            body=greeting,
+            kind="text",
         )
+        db.add(greeting_message)
     await db.flush()
+    from app.services.realtime import queue_event
+
+    participant_ids = [user.id, manager_id]
+    if greeting_message is not None:
+        queue_event(
+            db,
+            participant_ids,
+            "message.created",
+            {
+                "id": greeting_message.id,
+                "conversation_id": conv.id,
+                "sender_id": user.id,
+                "kind": greeting_message.kind,
+            },
+        )
+    queue_event(db, participant_ids, "conversation.updated", {"id": conv.id})
     return conv
 
 
@@ -280,6 +296,15 @@ async def mark_conversation_read(
     )
     await db.flush()
     await db.refresh(participant)
+    from app.services.realtime import queue_badge_refresh, queue_event
+
+    queue_event(
+        db,
+        [user.id],
+        "conversation.updated",
+        {"id": conversation_id, "last_read_at": participant.last_read_at.isoformat() if participant.last_read_at else None},
+    )
+    queue_badge_refresh(db, [user.id])
     return participant
 
 
@@ -353,6 +378,28 @@ async def send_message(db: AsyncSession, *, user: User, conversation_id: str, bo
     if reply_to_id:
         db.add(MessageReply(message_id=msg.id, reply_to_id=reply_to_id))
         await db.flush()
+    participant_ids = list(
+        await db.scalars(
+            select(ConversationParticipant.user_id).where(
+                ConversationParticipant.conversation_id == conversation_id
+            )
+        )
+    )
+    from app.services.realtime import queue_event
+
+    payload = {
+        "id": msg.id,
+        "conversation_id": conversation_id,
+        "sender_id": user.id,
+        "kind": msg.kind,
+    }
+    queue_event(db, participant_ids, "message.created", payload)
+    queue_event(
+        db,
+        participant_ids,
+        "conversation.updated",
+        {"id": conversation_id, "last_message_id": msg.id},
+    )
     return msg
 
 

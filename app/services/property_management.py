@@ -128,6 +128,34 @@ async def users_by_id(db: AsyncSession, user_ids: set[str]) -> dict[str, User]:
     return {row.id: row for row in rows}
 
 
+def inquiry_recipient_from_cache(
+    prop: Property,
+    *,
+    people: dict[str, User] | None = None,
+    agreement: AgentAgreement | None = None,
+) -> tuple[str, str] | None:
+    """Return the inquiry recipient when the needed rows are already loaded."""
+    lookup = people or {}
+    if is_handed_over(prop):
+        manager = lookup.get(prop.agent_user_id) if prop.agent_user_id else None
+        active = agreement if agreement and agreement.status == "active" else None
+        if (
+            active
+            and manager
+            and active.agent_id == prop.agent_user_id
+            and can_publish_agent(manager)
+        ):
+            return manager.id, "agent"
+        if manager is None and prop.agent_user_id:
+            return None
+    owner = lookup.get(prop.owner_user_id)
+    if owner is None:
+        return None
+    if owner.role == "agent":
+        return prop.owner_user_id, "agent"
+    return prop.owner_user_id, "landlord"
+
+
 async def inquiry_recipient(db: AsyncSession, prop: Property) -> tuple[str, str]:
     """Who receives a new rental inquiry, and whether that person is the agent.
 
@@ -188,7 +216,8 @@ async def management_fields(
         agent = await db.get(User, prop.agent_user_id)
     if owner is None:
         owner = await db.get(User, prop.owner_user_id)
-    recipient_id, recipient_role = await inquiry_recipient(db, prop)
+    cached = inquiry_recipient_from_cache(prop, people=lookup, agreement=agreement)
+    recipient_id, recipient_role = cached if cached else await inquiry_recipient(db, prop)
     recipient = lookup.get(recipient_id) or await db.get(User, recipient_id)
     managing_agent = public_person(agent) if (handed_over or (agent and agent.role == "agent")) else None
     payload = {

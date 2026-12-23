@@ -2,13 +2,15 @@ import asyncio
 from contextlib import asynccontextmanager, suppress
 import logging
 
-from fastapi import FastAPI
+from fastapi import FastAPI, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
 
 from app import __version__
+from app.api.v1.endpoints.realtime import live_updates_socket
 from app.api.v1.router import api_router
+import app.services.realtime  # noqa: F401  registers notification live-event hooks
 from app.core.config import get_settings
 from app.core.exceptions import FanectoError, fanecto_error_handler
 from app.core.logging import setup_logging
@@ -62,6 +64,10 @@ def create_app() -> FastAPI:
     )
     application.add_exception_handler(FanectoError, fanecto_error_handler)
     application.include_router(api_router, prefix=settings.api_prefix)
+
+    @application.websocket("/ws")
+    async def websocket_root(websocket: WebSocket):
+        await live_updates_socket(websocket, websocket.query_params.get("token"))
 
     @application.get("/health")
     async def health() -> dict:

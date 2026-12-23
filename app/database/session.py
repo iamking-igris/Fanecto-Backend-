@@ -63,6 +63,12 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
         try:
             yield session
             await session.commit()
+            from app.services.realtime import flush_session_events
+
+            await flush_session_events(session)
         except Exception:
             await session.rollback()
+            from app.services.realtime import discard_session_events
+
+            discard_session_events(session)
             raise

@@ -66,6 +66,20 @@ _KM_PER_DEGREE = 110.0
 _MAX_RADIUS_KM = 20_000.0
 
 
+def _queue_property_updated(db: AsyncSession, prop: Property, action: str) -> None:
+    from app.services.realtime import queue_event
+
+    audience = {prop.owner_user_id}
+    if prop.agent_user_id:
+        audience.add(prop.agent_user_id)
+    queue_event(
+        db,
+        audience,
+        "property.updated",
+        {"id": prop.id, "status": prop.status, "action": action},
+    )
+
+
 def _blank_to_none(value: str | None) -> str | None:
     if value is None:
         return None
@@ -499,39 +513,44 @@ async def serialize_property(
     viewer: User | None = None,
     agreement=None,
     people: dict | None = None,
+    images: list[dict] | None = None,
+    inspected_at=None,
+    inspected_loaded: bool = False,
 ) -> dict:
     """Build the PropertyPublic dict for a property (incl. computed fields)."""
-    images_result = await db.execute(
-        select(PropertyImage)
-        .where(PropertyImage.property_id == prop.id)
-        .order_by(PropertyImage.sort_order)
-    )
-    images = [
-        {
-            "id": img.id,
-            "url": stored_object_url(img.object_key),
-            "is_cover": img.is_cover,
-            "sort_order": img.sort_order,
-        }
-        for img in images_result.scalars().all()
-    ]
+    if images is None:
+        images_result = await db.execute(
+            select(PropertyImage)
+            .where(PropertyImage.property_id == prop.id)
+            .order_by(PropertyImage.sort_order)
+        )
+        images = [
+            {
+                "id": img.id,
+                "url": stored_object_url(img.object_key),
+                "is_cover": img.is_cover,
+                "sort_order": img.sort_order,
+            }
+            for img in images_result.scalars().all()
+        ]
     if prop.created_at is None:
         # freshly flushed row: server default not fetched yet
         await db.refresh(prop, attribute_names=["created_at"])
     created_at = prop.created_at or datetime.now(timezone.utc)
     # Computed: a property counts as inspected once an inspection report is ready.
-    inspected_row = (
-        await db.execute(
-            select(Inspection.completed_at)
-            .where(
-                Inspection.property_id == prop.id,
-                Inspection.report_status == "ready",
+    if not inspected_loaded:
+        inspected_row = (
+            await db.execute(
+                select(Inspection.completed_at)
+                .where(
+                    Inspection.property_id == prop.id,
+                    Inspection.report_status == "ready",
+                )
+                .order_by(Inspection.completed_at.desc().nulls_last())
+                .limit(1)
             )
-            .order_by(Inspection.completed_at.desc().nulls_last())
-            .limit(1)
-        )
-    ).first()
-    inspected_at = inspected_row[0] if inspected_row else None
+        ).first()
+        inspected_at = inspected_row[0] if inspected_row else None
     return {
         "id": prop.id,
         "owner_user_id": prop.owner_user_id,
@@ -595,9 +614,57 @@ async def serialize_properties(
         if agreement:
             people_ids.add(agreement.landlord_id)
             people_ids.add(agreement.agent_id)
-        recipient_id, _ = await inquiry_recipient(db, prop)
-        people_ids.add(recipient_id)
     people = await users_by_id(db, people_ids)
+    from app.services.property_management import inquiry_recipient_from_cache
+
+    missing_recipients = []
+    for prop in props:
+        cached = inquiry_recipient_from_cache(
+            prop, people=people, agreement=agreements.get(prop.id)
+        )
+        if cached:
+            people_ids.add(cached[0])
+        else:
+            missing_recipients.append(prop)
+    if missing_recipients:
+        for prop in missing_recipients:
+            recipient_id, _ = await inquiry_recipient(db, prop)
+            people_ids.add(recipient_id)
+        people = await users_by_id(db, people_ids)
+    property_ids = [prop.id for prop in props]
+    images_by_property: dict[str, list[dict]] = {pid: [] for pid in property_ids}
+    if property_ids:
+        image_rows = (
+            await db.scalars(
+                select(PropertyImage)
+                .where(PropertyImage.property_id.in_(property_ids))
+                .order_by(PropertyImage.sort_order, PropertyImage.id)
+            )
+        ).all()
+        for img in image_rows:
+            images_by_property[img.property_id].append(
+                {
+                    "id": img.id,
+                    "url": stored_object_url(img.object_key),
+                    "is_cover": img.is_cover,
+                    "sort_order": img.sort_order,
+                }
+            )
+        inspected_rows = (
+            await db.execute(
+                select(Inspection.property_id, Inspection.completed_at)
+                .where(
+                    Inspection.property_id.in_(property_ids),
+                    Inspection.report_status == "ready",
+                )
+                .order_by(Inspection.completed_at.desc().nulls_last())
+            )
+        ).all()
+    else:
+        inspected_rows = []
+    inspected_at: dict[str, object] = {}
+    for property_id, completed_at in inspected_rows:
+        inspected_at.setdefault(property_id, completed_at)
     return [
         await serialize_property(
             db,
@@ -606,6 +673,9 @@ async def serialize_properties(
             viewer=viewer,
             agreement=agreements.get(prop.id),
             people=people,
+            images=images_by_property.get(prop.id, []),
+            inspected_at=inspected_at.get(prop.id),
+            inspected_loaded=True,
         )
         for prop in props
     ]
@@ -871,6 +941,7 @@ async def create_property(
             fingerprint=fingerprint,
             existing=mapping,
         )
+    _queue_property_updated(db, prop, "created")
     return await serialize_property(db, prop, viewer=user)
 
 
@@ -905,6 +976,7 @@ async def update_property(
     for name, value in data.items():
         setattr(prop, name, value)
     await db.flush()
+    _queue_property_updated(db, prop, "updated")
     return await serialize_property(db, prop, viewer=user)
 
 
@@ -936,6 +1008,7 @@ async def publish_property(
     if previous != "published":
         prop.published_at = datetime.now(timezone.utc)
     await db.flush()
+    _queue_property_updated(db, prop, "published")
     return await serialize_property(db, prop, viewer=user)
 
 
@@ -955,6 +1028,7 @@ async def unpublish_property(
         raise ConflictError("Only a published listing can be unpublished")
     prop.status = "unpublished"
     await db.flush()
+    _queue_property_updated(db, prop, "updated")
     return await serialize_property(db, prop, viewer=user)
 
 
@@ -986,6 +1060,7 @@ async def delete_property(
     prop.status = "deleted"
     prop.deleted_at = deleted_at
     await db.flush()
+    _queue_property_updated(db, prop, "deleted")
     return {
         "id": prop.id,
         "status": prop.status,

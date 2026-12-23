@@ -101,6 +101,23 @@ Put this CORS policy on both R2 buckets so the browser can `PUT` from the app:
 
 When the provider is `r2`, send only `Content-Type` on the storage PUT. `X-Max-Bytes` is a local-storage header and is not part of the bucket CORS policy.
 
+## Live updates and navbar badges
+
+Connect a browser WebSocket to `GET /api/v1/ws?token=<access_token>` (alias: `/ws?token=...`). Send `ping` or `{"type":"ping"}`; the server replies `{"type":"pong"}` and emits `{"type":"heartbeat"}` about every 20 seconds.
+
+After connect the socket receives `{"type":"connected","payload":{"user_id":"..."}}`. Later events use `{type, payload}`:
+
+- `message.created`, `conversation.updated`
+- `agreement.updated`
+- `inspection.updated`
+- `notification.created`, `notification.updated`
+- `property.updated`
+- `badges.updated`
+
+`GET /api/v1/notifications/summary` and `GET /api/v1/badges` return `{unread_messages, unread_notifications, pending_agreements, pending_inspections}` for the signed-in user.
+
+Inspector booking accepts the directory `id` / `user_id` (the same canonical user id). `POST /api/v1/inspections/requests` also accepts `user_id` or `inspector_profile_id` as aliases of `inspector_id`.
+
 ## Tests
 
 ```bash
