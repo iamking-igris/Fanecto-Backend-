@@ -345,8 +345,8 @@ async def identity_document(uid: str, db: AsyncSession = Depends(get_db), admin:
         raise HTTPException(404, "No document on file")
     parsed = _parse_key(row.identity_document_object_key)
     _require_reader(parsed, admin)
-    if parsed.policy.public:
-        raise HTTPException(409, "Identity document must be private")
+    if parsed.policy.public or parsed.purpose != "id_document" or parsed.owner_id != uid:
+        raise HTTPException(409, "Identity document must be private and owned by the account")
     payload = await _access_payload(parsed)
     db.add(AuditLog(actor_id=admin.id, action="identity.document.view", target=uid))
     return {"url": payload["url"]}
