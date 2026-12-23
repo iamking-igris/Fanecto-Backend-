@@ -38,11 +38,26 @@ class PinInput(BaseModel):
     pinned: bool
 
 
+class ChatUser(BaseModel):
+    """Public chat identity with independent Fanecto and identity flags."""
+
+    id: str
+    display_name: str
+    role: str
+    avatar_url: str | None = None
+    created_at: datetime | None = None
+    fanecto_verified: bool
+    verification_status: str
+    identity_verified: bool = False
+
+
 class MessagePreview(BaseModel):
     id: str
     sender_id: str
     body: str
     kind: str
+    sender: ChatUser | None = None
+    author: ChatUser | None = None
 
 
 class ReadInput(BaseModel):
@@ -58,12 +73,13 @@ class RentalConversationCreate(BaseModel):
 
 
 class ParticipantProfile(BaseModel):
-    """Only public identity fields, never the account or verification record."""
+    """Public chat profile fields. Identity status is independent of Fanecto Verified."""
     role: str
     avatar_url: str | None
     created_at: datetime
     identity_verified: bool
     fanecto_verified: bool
+    verification_status: str
 
 
 class ConversationOut(BaseModel):
@@ -79,12 +95,16 @@ class ConversationOut(BaseModel):
     created_at: datetime
     updated_at: datetime | None = None
     participant_ids: list[str] = []
+    participants: list[ChatUser] = Field(default_factory=list)
     unread_count: int = 0
     last_read_at: datetime | None = None
     peer_reads: dict[str, datetime | None] = Field(default_factory=dict)
     participant_profiles: dict[str, ParticipantProfile] = Field(default_factory=dict)
     participant_names: dict[str, str] = Field(default_factory=dict)
+    counterpart: ChatUser | None = None
+    other_user: ChatUser | None = None
     pinned_message: MessagePreview | None = None
+    last_message: MessagePreview | None = None
 
     model_config = {"from_attributes": True}
 
@@ -106,6 +126,8 @@ class MessageOut(BaseModel):
     like_count: int = 0
     liked_by_me: bool = False
     reply_to: MessagePreview | None = None
+    sender: ChatUser | None = None
+    author: ChatUser | None = None
 
     model_config = {"from_attributes": True}
 
@@ -166,7 +188,8 @@ async def open_rental_conversation(
             )
         )
     )
-    queue_event(db, participant_ids, "conversation.updated", {"id": conv.id})
+    live = await messaging_service.live_chat_fields(db, conversation_id=conv.id)
+    queue_event(db, participant_ids, "conversation.updated", {"id": conv.id, **live})
     return await _conversation_out(db, conv, user)
 
 
