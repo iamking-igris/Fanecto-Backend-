@@ -56,3 +56,26 @@ def test_support_and_mail(client, monkeypatch):
     monkeypatch.setattr(get_settings(), "email_api_key", "test-only")
     result = client.post("/api/v1/admin/diagnostics/email", headers=headers, json={"to":"other@example.com"})
     assert "Accepted by Resend" in result.json()["result"]
+
+
+def test_user_management_and_announcement(client):
+    root = "/api/v1/admin/"
+    token, actor = _register(client, "seeker")
+    other, target = _register(client, "agent")
+    headers = _auth(token)
+    _db_exec("UPDATE users SET role='admin' WHERE id=?", (actor["id"],))
+    response = client.get(root+"operations/users", headers=headers, params={"q": target["email"]})
+    assert response.status_code == 200, response.text
+    row = response.json()["items"][0]
+    assert row["id"] == target["id"]
+    path = root+"operations/users/"+target["id"]
+    assert client.post(path, headers=headers, json={"action":"suspend","reason":"Review"}).status_code == 200
+    assert client.get(root+"operations/suspended", headers=headers, params={"q":target["id"]}).json()["total"] == 1
+    assert client.post(path, headers=headers, json={"action":"restore access","reason":"Cleared"}).status_code == 200
+    assert client.post(root+"operations/users/"+actor["id"], headers=headers, json={"action":"suspend","reason":"Review"}).status_code == 409
+    assert client.get(root+"metrics", headers=headers).status_code == 200
+    assert client.get(root+"configuration", headers=headers).status_code == 200
+    body = {"title":"Test notice","message":"Test only","audience":"agent","confirmed":True}
+    assert client.post(root+"announcements", headers=_auth(other), json=body).status_code == 403
+    assert client.post(root+"announcements", headers=headers, json=body).status_code == 200
+    assert client.get(root+"operations/announcements", headers=headers).json()["total"] >= 1
