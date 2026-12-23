@@ -81,7 +81,16 @@ async def peer_scope(db, uid):
     mine = aliased(ConversationParticipant)
     peer = aliased(ConversationParticipant)
     rows = (await db.execute(
-        select(Conversation.id, peer.user_id, ChatPresence.visible, ChatPresence.last_seen_at)
+        select(
+            Conversation.id,
+            peer.user_id,
+            ChatPresence.visible,
+            ChatPresence.last_seen_at,
+            User.role,
+            User.display_name,
+            User.verification_status,
+            User.fanecto_verified,
+        )
         .join(mine, mine.conversation_id == Conversation.id)
         .join(peer, peer.conversation_id == Conversation.id)
         .join(User, User.id == peer.user_id)
@@ -89,7 +98,21 @@ async def peer_scope(db, uid):
         .where(mine.user_id == uid, peer.user_id != uid, Conversation.restricted.is_(False),
                User.account_status == "active")
     )).all()
-    return {(cid, pid): (visible is not False, last_seen) for cid, pid, visible, last_seen in rows}
+    return {
+        (cid, pid): (
+            visible is not False,
+            last_seen,
+            {
+                "id": pid,
+                "role": role,
+                "display_name": display_name,
+                "fanecto_verified": bool(fanecto_verified),
+                "verification_status": verification_status or "unverified",
+                "identity_verified": (verification_status or "unverified") == "verified",
+            },
+        )
+        for cid, pid, visible, last_seen, role, display_name, verification_status, fanecto_verified in rows
+    }
 
 
 def snapshot(scope, own_visible=True, now=None):
@@ -102,11 +125,17 @@ def snapshot(scope, own_visible=True, now=None):
     for connection in connections.values():
         if now - connection.seen <= HEARTBEAT_TTL:
             by_user.setdefault(connection.user_id, []).append(connection)
-    for (cid, pid), (visible, last_seen) in scope.items():
+    for (cid, pid), entry in scope.items():
+        visible, last_seen = entry[:2]
+        identity = entry[2] if len(entry) > 2 and isinstance(entry[2], dict) else {}
         if not visible:
             continue
         current = by_user.get(pid, [])
-        peers[pid] = {"online": bool(current), "last_seen": None if current else timestamp(last_seen)}
+        peers[pid] = {
+            "online": bool(current),
+            "last_seen": None if current else timestamp(last_seen),
+            **identity,
+        }
         values = [
             c.activity for c in current
             if c.conversation == cid and c.activity and now - c.activity_at <= ACTIVITY_TTL

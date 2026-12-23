@@ -120,7 +120,8 @@ def test_chat_profiles_are_scoped_and_use_only_owned_avatars(client):
     assert set(profiles) == {owner, peer}
     assert profiles[owner] == {
         "role": "landlord", "avatar_url": profile["avatar_url"],
-        "identity_verified": False, "fanecto_verified": False, "created_at": profile["created_at"],
+        "identity_verified": False, "fanecto_verified": False,
+        "verification_status": "unverified", "created_at": profile["created_at"],
     }
     assert profiles[owner]["avatar_url"].endswith(slot["object_key"])
     assert profiles[peer]["avatar_url"] is None

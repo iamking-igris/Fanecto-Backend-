@@ -206,11 +206,12 @@ async def open_inspector_conversation(
     if greeting:
         await send_message(db, user=user, conversation_id=conv.id, body=greeting)
     elif created:
+        live = await live_chat_fields(db, conversation_id=conv.id)
         queue_event(
             db,
             [user.id, inspection.inspector_id],
             "conversation.updated",
-            {"id": conv.id},
+            {"id": conv.id, **live},
         )
     await db.flush()
     return conv
@@ -304,6 +305,9 @@ async def open_rental_conversation(
     from app.services.realtime import queue_event
 
     participant_ids = [user.id, manager_id]
+    live = await live_chat_fields(
+        db, conversation_id=conv.id, sender=user, message=greeting_message
+    )
     if greeting_message is not None:
         queue_event(
             db,
@@ -314,9 +318,10 @@ async def open_rental_conversation(
                 "conversation_id": conv.id,
                 "sender_id": user.id,
                 "kind": greeting_message.kind,
+                **live,
             },
         )
-    queue_event(db, participant_ids, "conversation.updated", {"id": conv.id})
+    queue_event(db, participant_ids, "conversation.updated", {"id": conv.id, **live})
     return conv
 
 
@@ -330,6 +335,160 @@ def _participant_avatar(user_id: str, key: str | None) -> str | None:
     if parsed.owner_id != user_id or parsed.purpose != "avatar":
         return None
     return stored_object_url(parsed.key)
+
+
+def chat_user_payload(
+    *,
+    user_id: str,
+    display_name: str,
+    role: str,
+    avatar_object_key: str | None,
+    created_at,
+    verification_status: str | None,
+    fanecto_verified: bool | None,
+) -> dict:
+    """Public chat identity, including independent Fanecto and identity flags."""
+    status = verification_status or "unverified"
+    return {
+        "id": user_id,
+        "display_name": display_name,
+        "role": role,
+        "avatar_url": _participant_avatar(user_id, avatar_object_key),
+        "created_at": created_at,
+        "fanecto_verified": bool(fanecto_verified),
+        "verification_status": status,
+        "identity_verified": status == "verified",
+    }
+
+
+def chat_user_from_model(person: User) -> dict:
+    return chat_user_payload(
+        user_id=person.id,
+        display_name=person.display_name,
+        role=person.role,
+        avatar_object_key=person.avatar_object_key,
+        created_at=person.created_at,
+        verification_status=person.verification_status,
+        fanecto_verified=person.fanecto_verified,
+    )
+
+
+def json_safe_chat_user(card: dict | None) -> dict | None:
+    if card is None:
+        return None
+    payload = dict(card)
+    created = payload.get("created_at")
+    if hasattr(created, "isoformat"):
+        payload["created_at"] = created.isoformat()
+    return payload
+
+
+def json_safe_message_preview(preview: dict | None) -> dict | None:
+    if preview is None:
+        return None
+    payload = dict(preview)
+    if "sender" in payload:
+        payload["sender"] = json_safe_chat_user(payload.get("sender"))
+        payload["author"] = json_safe_chat_user(payload.get("author") or payload.get("sender"))
+    return payload
+
+
+async def load_chat_users(db: AsyncSession, user_ids) -> dict[str, dict]:
+    ids = [uid for uid in dict.fromkeys(user_ids) if uid]
+    if not ids:
+        return {}
+    rows = await db.scalars(select(User).where(User.id.in_(ids)))
+    return {person.id: chat_user_from_model(person) for person in rows}
+
+
+async def conversation_participant_cards(db: AsyncSession, conversation_id: str) -> list[dict]:
+    rows = await db.scalars(
+        select(User)
+        .join(ConversationParticipant, ConversationParticipant.user_id == User.id)
+        .where(ConversationParticipant.conversation_id == conversation_id)
+        .order_by(User.id)
+    )
+    return [chat_user_from_model(person) for person in rows]
+
+
+def attach_sender(preview: dict, sender: dict | None) -> dict:
+    payload = dict(preview)
+    payload["sender"] = sender
+    payload["author"] = sender
+    return payload
+
+
+async def last_messages_for(db: AsyncSession, conv_ids: list[str]) -> dict[str, Message]:
+    if not conv_ids:
+        return {}
+    stamp = (
+        select(
+            Message.conversation_id.label("conversation_id"),
+            func.max(Message.created_at).label("created_at"),
+        )
+        .where(Message.conversation_id.in_(conv_ids))
+        .group_by(Message.conversation_id)
+        .subquery()
+    )
+    rows = (
+        await db.scalars(
+            select(Message).join(
+                stamp,
+                and_(
+                    Message.conversation_id == stamp.c.conversation_id,
+                    Message.created_at == stamp.c.created_at,
+                ),
+            )
+        )
+    ).all()
+    latest: dict[str, Message] = {}
+    for message in rows:
+        current = latest.get(message.conversation_id)
+        if current is None or message.id > current.id:
+            latest[message.conversation_id] = message
+    return latest
+
+
+async def live_chat_fields(
+    db: AsyncSession,
+    *,
+    conversation_id: str,
+    sender: User | None = None,
+    message: Message | None = None,
+) -> dict:
+    """Participant and sender cards for a WebSocket chat event."""
+    cards = await conversation_participant_cards(db, conversation_id)
+    by_id = {card["id"]: card for card in cards}
+    sender_card = None
+    if sender is not None:
+        sender_card = by_id.get(sender.id) or chat_user_from_model(sender)
+    elif message is not None:
+        sender_card = by_id.get(message.sender_id)
+        if sender_card is None:
+            loaded = await load_chat_users(db, [message.sender_id])
+            sender_card = loaded.get(message.sender_id)
+    if message is None:
+        latest = await last_messages_for(db, [conversation_id])
+        message = latest.get(conversation_id)
+        if message is not None and sender_card is None:
+            sender_card = by_id.get(message.sender_id)
+            if sender_card is None:
+                loaded = await load_chat_users(db, [message.sender_id])
+                sender_card = loaded.get(message.sender_id)
+    payload = {
+        "participants": [json_safe_chat_user(card) for card in cards],
+    }
+    if sender_card is not None:
+        safe_sender = json_safe_chat_user(sender_card)
+        payload["sender"] = safe_sender
+        payload["author"] = safe_sender
+    if message is not None:
+        last_sender = sender_card or by_id.get(message.sender_id)
+        payload["last_message"] = json_safe_message_preview(
+            attach_sender(message_preview(message), last_sender)
+        )
+        payload["last_message_id"] = message.id
+    return payload
 
 
 async def conversation_views(
@@ -363,14 +522,28 @@ async def conversation_views(
     peer_reads: dict[str, dict] = {}
     participant_names: dict[str, dict] = {}
     participant_profiles: dict[str, dict] = {}
+    participant_cards: dict[str, list[dict]] = {}
+    users_by_id: dict[str, dict] = {}
     for row in participant_rows:
         conv_id, participant_id, read_at, display_name = row[:4]
+        card = chat_user_payload(
+            user_id=participant_id,
+            display_name=display_name,
+            role=row.role,
+            avatar_object_key=row.avatar_object_key,
+            created_at=row.created_at,
+            verification_status=row.verification_status,
+            fanecto_verified=row.fanecto_verified,
+        )
+        users_by_id[participant_id] = card
+        participant_cards.setdefault(conv_id, []).append(card)
         participant_profiles.setdefault(conv_id, {})[participant_id] = {
-            "role": row.role,
-            "avatar_url": _participant_avatar(participant_id, row.avatar_object_key),
-            "created_at": row.created_at,
-            "identity_verified": row.verification_status == "verified",
-            "fanecto_verified": row.fanecto_verified,
+            "role": card["role"],
+            "avatar_url": card["avatar_url"],
+            "created_at": card["created_at"],
+            "identity_verified": card["identity_verified"],
+            "fanecto_verified": card["fanecto_verified"],
+            "verification_status": card["verification_status"],
         }
         participant_names.setdefault(conv_id, {})[participant_id] = display_name
         participants.setdefault(conv_id, []).append(participant_id)
@@ -403,28 +576,53 @@ async def conversation_views(
     unread = {conv_id: int(count) for conv_id, count in unread_rows.all()}
     activity_rows = await db.execute(select(Message.conversation_id, func.max(Message.created_at)).where(Message.conversation_id.in_(conv_ids)).group_by(Message.conversation_id))
     activity = dict(activity_rows.all())
+    latest = await last_messages_for(db, conv_ids)
     pins = await db.execute(select(ConversationPin.conversation_id, Message).join(Message, Message.id == ConversationPin.message_id).where(ConversationPin.conversation_id.in_(conv_ids), Message.conversation_id == ConversationPin.conversation_id))
-    pinned = {cid: message_preview(message) for cid, message in pins.all()}
-    return [
-        {
-            "id": conv.id,
-            "context": conv.context,
-            "property_id": conv.property_id,
-            "inspection_id": conv.inspection_id,
-            "roommate_listing_id": conv.roommate_listing_id,
-            "restricted": conv.restricted,
-            "created_at": conv.created_at,
-            "updated_at": activity.get(conv.id) or conv.created_at,
-            "participant_ids": participants.get(conv.id, []),
-            "participant_profiles": participant_profiles.get(conv.id, {}),
-            "participant_names": participant_names.get(conv.id, {}),
-            "unread_count": unread.get(conv.id, 0),
-            "last_read_at": last_read.get(conv.id),
-            "peer_reads": peer_reads.get(conv.id, {}),
-            "pinned_message": pinned.get(conv.id),
-        }
-        for conv in conversations
-    ]
+    pinned_rows = list(pins.all())
+    missing_senders = {
+        message.sender_id
+        for message in [*latest.values(), *(row[1] for row in pinned_rows)]
+        if message.sender_id not in users_by_id
+    }
+    if missing_senders:
+        users_by_id.update(await load_chat_users(db, missing_senders))
+    pinned = {
+        cid: attach_sender(message_preview(message), users_by_id.get(message.sender_id))
+        for cid, message in pinned_rows
+    }
+    views = []
+    for conv in conversations:
+        people = participant_cards.get(conv.id, [])
+        others = [person for person in people if person["id"] != user.id]
+        counterpart = others[0] if len(others) == 1 else None
+        last = latest.get(conv.id)
+        last_payload = None
+        if last is not None:
+            last_payload = attach_sender(message_preview(last), users_by_id.get(last.sender_id))
+        views.append(
+            {
+                "id": conv.id,
+                "context": conv.context,
+                "property_id": conv.property_id,
+                "inspection_id": conv.inspection_id,
+                "roommate_listing_id": conv.roommate_listing_id,
+                "restricted": conv.restricted,
+                "created_at": conv.created_at,
+                "updated_at": activity.get(conv.id) or conv.created_at,
+                "participant_ids": participants.get(conv.id, []),
+                "participants": people,
+                "participant_profiles": participant_profiles.get(conv.id, {}),
+                "participant_names": participant_names.get(conv.id, {}),
+                "counterpart": counterpart,
+                "other_user": counterpart,
+                "unread_count": unread.get(conv.id, 0),
+                "last_read_at": last_read.get(conv.id),
+                "peer_reads": peer_reads.get(conv.id, {}),
+                "pinned_message": pinned.get(conv.id),
+                "last_message": last_payload,
+            }
+        )
+    return views
 
 
 async def mark_conversation_read(
@@ -460,11 +658,16 @@ async def mark_conversation_read(
     await db.refresh(participant)
     from app.services.realtime import queue_badge_refresh, queue_event
 
+    live = await live_chat_fields(db, conversation_id=conversation_id)
     queue_event(
         db,
         [user.id],
         "conversation.updated",
-        {"id": conversation_id, "last_read_at": participant.last_read_at.isoformat() if participant.last_read_at else None},
+        {
+            "id": conversation_id,
+            "last_read_at": participant.last_read_at.isoformat() if participant.last_read_at else None,
+            **live,
+        },
     )
     queue_badge_refresh(db, [user.id])
     return participant
@@ -549,18 +752,22 @@ async def send_message(db: AsyncSession, *, user: User, conversation_id: str, bo
     )
     from app.services.realtime import queue_event
 
+    live = await live_chat_fields(
+        db, conversation_id=conversation_id, sender=user, message=msg
+    )
     payload = {
         "id": msg.id,
         "conversation_id": conversation_id,
         "sender_id": user.id,
         "kind": msg.kind,
+        **live,
     }
     queue_event(db, participant_ids, "message.created", payload)
     queue_event(
         db,
         participant_ids,
         "conversation.updated",
-        {"id": conversation_id, "last_message_id": msg.id},
+        {"id": conversation_id, **live},
     )
     return msg
 
@@ -607,8 +814,19 @@ async def message_metadata(db: AsyncSession, *, user: User, messages: list[Messa
     )).where(MessageLike.message_id.in_(ids)).group_by(MessageLike.message_id))
     metadata = {mid: {"like_count": count, "liked_by_me": bool(mine)} for mid, count, mine in likes.all()}
     replies = await db.execute(select(MessageReply.message_id, Message).join(Message, Message.id == MessageReply.reply_to_id).where(MessageReply.message_id.in_(ids)))
-    for mid, target in replies.all():
-        metadata.setdefault(mid, {})["reply_to"] = message_preview(target)
+    reply_rows = list(replies.all())
+    senders = await load_chat_users(
+        db,
+        [message.sender_id for message in messages] + [target.sender_id for _, target in reply_rows],
+    )
+    for mid, target in reply_rows:
+        metadata.setdefault(mid, {})["reply_to"] = attach_sender(
+            message_preview(target), senders.get(target.sender_id)
+        )
+    for message in messages:
+        metadata.setdefault(message.id, {})
+        metadata[message.id]["sender"] = senders.get(message.sender_id)
+        metadata[message.id]["author"] = senders.get(message.sender_id)
     return metadata
 
 
@@ -637,4 +855,7 @@ async def set_message_pin(db: AsyncSession, *, user: User, conversation_id: str,
     await db.flush()
     result = await db.execute(select(Message).join(ConversationPin, ConversationPin.message_id == Message.id).where(ConversationPin.conversation_id == conversation_id, Message.conversation_id == conversation_id))
     current = result.scalar_one_or_none()
-    return message_preview(current) if current else None
+    if current is None:
+        return None
+    senders = await load_chat_users(db, [current.sender_id])
+    return attach_sender(message_preview(current), senders.get(current.sender_id))
