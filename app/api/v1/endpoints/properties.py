@@ -32,6 +32,15 @@ from app.models.property import Property, PropertyImage, SavedProperty
 from app.models.inspection import Inspection
 from app.models.user import User
 from app.services.agent_listing_policy import can_publish_agent
+from app.services.property_create import (
+    ensure_idempotent_replay,
+    fingerprint_from_create,
+    lock_creator,
+    normalize_idempotency_key,
+    property_for_idempotency_key,
+    recent_duplicate,
+    remember_idempotency_key,
+)
 from app.services.property_management import (
     agreements_by_property,
     inquiry_recipient,
@@ -385,6 +394,24 @@ def _is_deleted(prop: Property) -> bool:
     return prop.status == "deleted" or prop.deleted_at is not None
 
 
+def unique_properties(props: list[Property]) -> list[Property]:
+    """Keep the first occurrence of each listing id.
+
+    Inventory queries filter with OR rather than a join, so a row should
+    already appear once. Deduplicating here keeps GET /properties,
+    GET /properties?mine=true, and GET /properties/mine stable if a later
+    join or overlapping owner/agent/managed match ever fans a row out.
+    """
+    seen: set[str] = set()
+    unique: list[Property] = []
+    for prop in props:
+        if prop.id in seen:
+            continue
+        seen.add(prop.id)
+        unique.append(prop)
+    return unique
+
+
 def _can_edit_property(prop: Property, user: User) -> bool:
     return (
         user.role == "admin"
@@ -683,10 +710,10 @@ async def list_properties(
     result = await db.execute(q.limit(page_size))
     if near is not None:
         rows = result.all()
-        props = [prop for prop, _dist in rows]
+        props = unique_properties([prop for prop, _dist in rows])
         distances = {prop.id: float(dist) for prop, dist in rows}
         return await serialize_properties(db, props, viewer=viewer, distances=distances)
-    props = list(result.scalars().all())
+    props = unique_properties(list(result.scalars().all()))
     return await serialize_properties(db, props, viewer=viewer)
 
 
@@ -705,7 +732,7 @@ async def list_saved_properties(
         )
         .order_by(SavedProperty.created_at.desc())
     )
-    props = list(result.scalars().all())
+    props = unique_properties(list(result.scalars().all()))
     return await serialize_properties(db, props, viewer=user)
 
 
@@ -734,7 +761,7 @@ async def list_my_properties(
     )
     if status is not None:
         q = q.where(Property.status == status)
-    props = list((await db.scalars(q)).all())
+    props = unique_properties(list((await db.scalars(q)).all()))
     return await serialize_properties(db, props, viewer=user)
 
 
@@ -769,7 +796,33 @@ async def create_property(
     body: PropertyCreate,
     db: AsyncSession = Depends(get_db),
     user: User = Depends(require_roles("landlord", "agent")),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ) -> dict:
+    key = normalize_idempotency_key(idempotency_key)
+    fingerprint = fingerprint_from_create(body)
+    # One create at a time per caller so a double click cannot insert twice.
+    await lock_creator(db, user)
+
+    mapping = None
+    if key is not None:
+        mapping, replay = await property_for_idempotency_key(db, user.id, key)
+        if mapping is not None and replay is not None and not _is_deleted(replay):
+            ensure_idempotent_replay(mapping, fingerprint)
+            return await serialize_property(db, replay, viewer=user)
+
+    duplicate = await recent_duplicate(db, user.id, fingerprint)
+    if duplicate is not None:
+        if key is not None:
+            await remember_idempotency_key(
+                db,
+                user_id=user.id,
+                key=key,
+                property_id=duplicate.id,
+                fingerprint=fingerprint,
+                existing=mapping,
+            )
+        return await serialize_property(db, duplicate, viewer=user)
+
     prop = Property(
         owner_user_id=user.id if user.role == "landlord" else user.id,
         agent_user_id=user.id if user.role == "agent" else None,
@@ -809,6 +862,15 @@ async def create_property(
         prop.agent_user_id = user.id
     db.add(prop)
     await db.flush()
+    if key is not None:
+        await remember_idempotency_key(
+            db,
+            user_id=user.id,
+            key=key,
+            property_id=prop.id,
+            fingerprint=fingerprint,
+            existing=mapping,
+        )
     return await serialize_property(db, prop, viewer=user)
 
 

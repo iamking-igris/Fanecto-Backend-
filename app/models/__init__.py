@@ -1,5 +1,5 @@
 from app.models.user import User, OAuthAccount, SessionToken
-from app.models.property import Property, PropertyImage, SavedProperty
+from app.models.property import Property, PropertyCreateIdempotency, PropertyImage, SavedProperty
 from app.models.inspection import (
     Inspection,
     InspectionQuote,
@@ -23,6 +23,7 @@ __all__ = [
     "OAuthAccount",
     "SessionToken",
     "Property",
+    "PropertyCreateIdempotency",
     "PropertyImage",
     "SavedProperty",
     "Inspection",
