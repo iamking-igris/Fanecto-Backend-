@@ -8,7 +8,7 @@ from app.api.deps import require_roles
 from app.database.session import get_db
 from app.models.user import User
 from app.schemas.auth import AdminUserPublic
-from app.services import admin_service
+from app.services import admin_display, admin_service
 
 router = APIRouter(prefix="/admin", tags=["admin"])
 
@@ -23,11 +23,15 @@ class VerificationBody(BaseModel):
 
 
 class AuditLogOut(BaseModel):
-    """Stored audit_logs columns.
+    """Stored audit_logs columns plus resolved labels for the console.
 
     The table has no actor_user_id, target_type, target_id, or JSON details
     column. `actor_id` is the acting user, `target` is a single string (today
     the affected user id), and `reason` is optional plain text.
+
+    `title`, `subtitle`, and `display` are additive. `display.actor` is the
+    acting user card; `display.target` is a human-readable resolution of
+    `target` when it encodes a user, property, or other record id.
     """
 
     id: str
@@ -36,6 +40,9 @@ class AuditLogOut(BaseModel):
     target: str
     reason: str | None = None
     created_at: datetime
+    title: str | None = None
+    subtitle: str | None = None
+    display: dict | None = None
 
     model_config = {"from_attributes": True}
 
@@ -55,7 +62,8 @@ async def audit_logs(
     user: User = Depends(require_roles("admin")),
 ):
     """Newest audit rows first. Admin only."""
-    return await admin_service.list_audit_logs(db, user=user, limit=limit)
+    rows = await admin_service.list_audit_logs(db, user=user, limit=limit)
+    return await admin_display.present_audit_logs(db, rows)
 
 
 @router.get("/users", response_model=list[AdminUserPublic])
@@ -198,13 +206,19 @@ async def queue(kind: str, page: int = Query(0, ge=0), q: str = Query("", max_le
     if model is User and status:
         stmt = stmt.where((User.verification_status if kind == "identity" else User.account_status) == status)
     if q.strip():
-        stmt = stmt.where(or_(*(cast(getattr(model, f), String).icontains(q.strip(), autoescape=True)
-                                for f in ["id", *fields])))
+        needle = q.strip()
+        clauses = [cast(getattr(model, f), String).icontains(needle, autoescape=True)
+                   for f in ["id", *fields]]
+        clauses.extend(admin_display.related_search_clauses(kind, model, needle))
+        stmt = stmt.where(or_(*clauses))
     total = await db.scalar(select(func.count()).select_from(stmt.subquery()))
     rows = (await db.scalars(stmt.order_by(model.created_at.desc(), model.id).offset(page * 20).limit(20))).all()
+    labels = await admin_display.present_rows(db, kind, list(rows))
     return {"total": total, "items": [
         {"id": row.id, "date": row.created_at, "actions": list(controls(kind, row)),
-         "fields": {**{f: getattr(row, f) for f in fields}, **({"document_on_file": bool(row.identity_document_object_key)} if kind == "identity" else {})}} for row in rows]}
+         "fields": {**{f: getattr(row, f) for f in fields}, **({"document_on_file": bool(row.identity_document_object_key)} if kind == "identity" else {})},
+         "title": extra["title"], "subtitle": extra["subtitle"], "display": extra["display"]}
+        for row, extra in zip(rows, labels)]}
 
 
 class Decision(BaseModel):
