@@ -180,6 +180,8 @@ class AdminUserPublic(UserPublic):
     """Admin user payloads include the stored identity-document object key."""
 
     identity_document_object_key: str | None = None
+    suspended_until: datetime | None = None
+    status_reason: str | None = None
 
 
 TokenResponse.model_rebuild()

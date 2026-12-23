@@ -68,8 +68,9 @@ async def login_user(db: AsyncSession, data: LoginRequest) -> TokenResponse:
     user = result.scalar_one_or_none()
     if not user or not user.password_hash or not verify_password(data.password, user.password_hash):
         raise UnauthorizedError("Invalid email or password")
-    if user.account_status == "suspended":
-        raise ForbiddenError("Account suspended")
+    from app.services.account_status import ensure_can_authenticate
+
+    ensure_can_authenticate(user)
     token = create_access_token(user_id=user.id, role=user.role)  # type: ignore[arg-type]
     return TokenResponse(access_token=token, user=UserPublic.model_validate(user))
 

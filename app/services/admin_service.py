@@ -58,9 +58,20 @@ async def set_user_status(
         raise NotFoundError("User not found")
     if target.role == "admin":
         raise ForbiddenError("Administrator accounts cannot be modified here")
-    if status not in {"active", "suspended", "restricted"}:
+    if status not in {"active", "suspended", "restricted", "banned"}:
         raise ForbiddenError("Invalid status")
+    if admin.id == user_id:
+        raise ForbiddenError("You cannot change your own account status")
     target.account_status = status
+    if status == "active":
+        target.suspended_until = None
+        target.status_reason = None
+    elif reason:
+        target.status_reason = reason
+    if status in {"suspended", "banned"}:
+        from app.services.admin_moderation import revoke_sessions
+
+        await revoke_sessions(db, target.id)
     db.add(
         AuditLog(
             actor_id=admin.id,

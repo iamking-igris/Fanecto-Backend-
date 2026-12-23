@@ -31,8 +31,11 @@ async def get_current_user(
     user = result.scalar_one_or_none()
     if not user:
         raise UnauthorizedError("User not found")
-    if user.account_status == "suspended":
-        raise ForbiddenError("Account suspended")
+    from app.services.account_status import ensure_can_authenticate, ensure_write_allowed
+
+    ensure_can_authenticate(user)
+    if request:
+        ensure_write_allowed(user, request.method)
     if user.role == "landlord" and request and request.method not in ("GET", "HEAD", "OPTIONS"):
         route = request.scope["route"].path
         if not route.endswith(("/support/tickets", "/password/change", "/read", "/appeal")):

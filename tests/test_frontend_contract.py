@@ -835,8 +835,9 @@ def test_profile_and_roommate_migration_keeps_existing_rows(tmp_path):
         ).fetchone()
         assert listing == ("Old room", "active", 10_000, None, None, None)
         version = conn.execute("SELECT version_num FROM alembic_version").fetchone()
-        assert version == ("d4a91c07e2b8",)
+        assert version == ("e7c4a91b02d6",)
         assert {"service_areas", "agent_availability", "agent_availability_updated_at"} <= user_columns
+        assert {"suspended_until", "status_reason"} <= user_columns
         tables = {
             row[0]
             for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")

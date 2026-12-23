@@ -41,7 +41,7 @@ class Message(Base):
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
     conversation_id: Mapped[str] = mapped_column(ForeignKey("conversations.id"), index=True)
-    sender_id: Mapped[str] = mapped_column(String(36), index=True)
+    sender_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
     body: Mapped[str] = mapped_column(Text, nullable=False)
     kind: Mapped[str] = mapped_column(String(32), default="text")  # text|system|quote
     quote_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
@@ -74,7 +74,7 @@ class RentalIncident(Base):
     __tablename__ = "rental_incidents"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
-    user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
+    user_id: Mapped[str | None] = mapped_column(ForeignKey("users.id"), index=True, nullable=True)
     thread: Mapped[str | None] = mapped_column(String(36))
     fingerprint: Mapped[str | None] = mapped_column(String(64), unique=True)
     source: Mapped[str] = mapped_column(String(24))
