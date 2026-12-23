@@ -585,7 +585,8 @@ def test_agent_listing_verification_optional_only_in_test_mode(client, monkeypat
     assert other.status_code in (403, 404)
 
     monkeypatch.setattr(settings, "rent_checkout", "disabled")
-    draft = _create_property(client, token)
+    # Distinct title: an identical rapid repost now returns the first listing.
+    draft = _create_property(client, token, title="Second agent draft listing")
     assert client.get("/api/v1/auth/me", headers=headers).json()["agent_listing_test_mode"] is False
     denied = client.post(f"/api/v1/properties/{draft['id']}/publish", headers=headers)
     assert denied.status_code == 403, denied.text

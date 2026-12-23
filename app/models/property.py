@@ -107,3 +107,23 @@ class SavedProperty(Base):
     user_id: Mapped[str] = mapped_column(String(36), index=True)
     property_id: Mapped[str] = mapped_column(ForeignKey("properties.id"), index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class PropertyCreateIdempotency(Base):
+    """Maps an optional Idempotency-Key to the listing that create returned."""
+
+    __tablename__ = "property_create_idempotency"
+    __table_args__ = (
+        UniqueConstraint(
+            "user_id",
+            "idempotency_key",
+            name="uq_property_create_idempotency_user_key",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    user_id: Mapped[str] = mapped_column(String(36), index=True, nullable=False)
+    idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    property_id: Mapped[str] = mapped_column(ForeignKey("properties.id"), index=True, nullable=False)
+    request_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
