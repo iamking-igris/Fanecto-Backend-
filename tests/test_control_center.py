@@ -29,3 +29,30 @@ def test_console(client, monkeypatch):
         assert client.post(url,headers=_auth(owner)).status_code == 403
         assert client.post(url,headers=headers).status_code == 200
         assert client.post(url,headers=headers).status_code == 429
+
+
+def test_support_and_mail(client, monkeypatch):
+    import httpx
+    for key in list(__import__("os").environ):
+        if key.lower().endswith("_proxy"):
+            monkeypatch.delenv(key)
+    from app.core.config import get_settings
+    token, actor = _register(client, "seeker")
+    headers = _auth(token)
+    ticket = client.post("/api/v1/support/tickets", headers=headers,
+                         json={"category": "general", "subject": "Need help", "description": "Test ticket"})
+    path = "/api/v1/admin/operations/support/" + ticket.json()["id"]
+    _db_exec("UPDATE users SET role='admin', email_verified_at=CURRENT_TIMESTAMP WHERE id=?", (actor["id"],))
+    for action in ["review", "resolve", "reopen"]:
+        assert client.post(path, headers=headers, json={"action":action,"reason":"Test decision"}).status_code == 200
+
+    async def capture(self, url, **kwargs):
+        assert url == "https://api.resend.com/emails"
+        assert kwargs["json"]["to"] == [actor["email"]]
+        return httpx.Response(202)
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", capture)
+    monkeypatch.setattr(get_settings(), "email_provider", "resend")
+    monkeypatch.setattr(get_settings(), "email_api_key", "test-only")
+    result = client.post("/api/v1/admin/diagnostics/email", headers=headers, json={"to":"other@example.com"})
+    assert "Accepted by Resend" in result.json()["result"]
