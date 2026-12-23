@@ -66,6 +66,17 @@ class InspectionPublic(BaseModel):
     full_refund_if_cancelled: bool = False
     refund_eligible: bool = False
     refund_amount: int = 0
+    suggested_scheduled_at: datetime | None = None
+    suggested_date: str | None = None
+    suggested_time: str | None = None
+    suggested_by_user_id: str | None = None
+    suggested_by_role: str | None = None
+    suggested_note: str | None = None
+    reschedule_status: str = "none"
+    can_suggest_time: bool = False
+    can_accept_suggested_time: bool = False
+    inspector_conversation_id: str | None = None
+    can_chat_inspector: bool = False
 
     model_config = {"from_attributes": True}
 
@@ -105,4 +116,17 @@ class ReportSubmitRequest(BaseModel):
 
 class InspectionCancelRequest(BaseModel):
     reason: str | None = Field(default=None, max_length=500)
+
+
+class SuggestTimeRequest(BaseModel):
+    suggested_scheduled_at: datetime | None = None
+    suggested_date: str | None = Field(default=None, max_length=32)
+    suggested_time: str | None = Field(default=None, max_length=32)
+    note: str | None = Field(default=None, max_length=500)
+    reason: str | None = Field(default=None, max_length=500)
+
+
+class ChatInspectorRequest(BaseModel):
+    message: str | None = Field(default=None, max_length=5000)
+    body: str | None = Field(default=None, max_length=5000)
 

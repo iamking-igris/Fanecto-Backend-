@@ -31,6 +31,7 @@ INSPECTOR_ATTENTION = {
 MANAGER_ATTENTION = {
     "awaiting_property_authorization",
 }
+PENDING_RESCHEDULE = "pending"
 
 
 async def unread_message_count(db: AsyncSession, user_id: str) -> int:
@@ -83,11 +84,12 @@ async def pending_agreement_count(db: AsyncSession, user: User) -> int:
 
 
 async def pending_inspection_count(db: AsyncSession, user: User) -> int:
+    pending_reschedule = Inspection.reschedule_status == PENDING_RESCHEDULE
     if user.role in {"student", "seeker"}:
         result = await db.scalar(
             select(func.count()).where(
                 Inspection.seeker_id == user.id,
-                Inspection.status.in_(STUDENT_ATTENTION),
+                or_(Inspection.status.in_(STUDENT_ATTENTION), pending_reschedule),
             )
         )
         return int(result or 0)
@@ -95,7 +97,7 @@ async def pending_inspection_count(db: AsyncSession, user: User) -> int:
         result = await db.scalar(
             select(func.count()).where(
                 Inspection.inspector_id == user.id,
-                Inspection.status.in_(INSPECTOR_ATTENTION),
+                or_(Inspection.status.in_(INSPECTOR_ATTENTION), pending_reschedule),
             )
         )
         return int(result or 0)
@@ -106,7 +108,7 @@ async def pending_inspection_count(db: AsyncSession, user: User) -> int:
             .join(Property, Property.id == Inspection.property_id)
             .where(
                 Property.owner_user_id == user.id,
-                Inspection.status.in_(MANAGER_ATTENTION),
+                or_(Inspection.status.in_(MANAGER_ATTENTION), pending_reschedule),
             )
         )
         return int(result or 0)
@@ -117,13 +119,18 @@ async def pending_inspection_count(db: AsyncSession, user: User) -> int:
             .join(Property, Property.id == Inspection.property_id)
             .where(
                 Property.agent_user_id == user.id,
-                Inspection.status.in_(MANAGER_ATTENTION),
+                or_(Inspection.status.in_(MANAGER_ATTENTION), pending_reschedule),
             )
         )
         return int(result or 0)
     if user.role == "admin":
         result = await db.scalar(
-            select(func.count()).where(Inspection.status.in_(MANAGER_ATTENTION | INSPECTOR_ATTENTION))
+            select(func.count()).where(
+                or_(
+                    Inspection.status.in_(MANAGER_ATTENTION | INSPECTOR_ATTENTION),
+                    pending_reschedule,
+                )
+            )
         )
         return int(result or 0)
     return 0

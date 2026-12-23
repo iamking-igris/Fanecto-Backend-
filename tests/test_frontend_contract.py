@@ -832,12 +832,20 @@ def test_profile_and_roommate_migration_keeps_existing_rows(tmp_path):
         ).fetchone()
         assert listing == ("Old room", "active", 10_000, None, None, None)
         version = conn.execute("SELECT version_num FROM alembic_version").fetchone()
-        assert version == ("b7e4c1a90d23",)
+        assert version == ("c8f2a91d04e7",)
         tables = {
             row[0]
             for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
         }
         assert "property_create_idempotency" in tables
+        inspection_columns = {row[1] for row in conn.execute("PRAGMA table_info(inspections)")}
+        assert {
+            "suggested_scheduled_at",
+            "suggested_by_user_id",
+            "suggested_by_role",
+            "suggested_note",
+            "reschedule_status",
+        } <= inspection_columns
         assert conn.execute("SELECT body FROM messages WHERE id = 'message-existing'").fetchone() == ("Original text",)
         for table in ("message_likes", "message_replies", "conversation_pins"):
             assert conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone() == (0,)

@@ -9,7 +9,7 @@ from app.api.deps import get_current_user, require_roles
 from app.core.exceptions import ConflictError, ForbiddenError, NotFoundError
 from app.core.permissions import can_manage_property
 from app.database.session import get_db
-from app.models.inspection import Inspection, InspectionQuote, InspectionReport
+from app.models.inspection import Inspection, InspectionAccessAuthorization, InspectionQuote, InspectionReport
 from app.models.property import Property, PropertyImage
 from app.models.platform import Notification
 from app.integrations.storage.factory import stored_object_url
@@ -18,6 +18,7 @@ from app.schemas.auth import UserPublic
 from app.schemas.availability import AvailabilityUpdate
 from app.schemas.inspection import (
     AccessDecisionRequest,
+    ChatInspectorRequest,
     InspectionPublic,
     InspectionPropertySummary,
     InspectionCancelRequest,
@@ -26,15 +27,17 @@ from app.schemas.inspection import (
     QuotePublic,
     QuoteRespondRequest,
     ReportSubmitRequest,
+    SuggestTimeRequest,
 )
-from app.services import inspection_service, hosted_collection
+from app.services import inspection_service, hosted_collection, messaging_service
 from app.services.inspection_media import render_report_media
+from app.api.v1.endpoints.messages import ConversationOut, _conversation_out
 
 router = APIRouter(prefix="/inspections", tags=["inspections"])
 
 
 async def inspection_public_many(
-    db: AsyncSession, inspections: list[Inspection]
+    db: AsyncSession, inspections: list[Inspection], user: User | None = None
 ) -> list[InspectionPublic]:
     """Attach role-scoped job context without exposing private property or user fields.
 
@@ -75,9 +78,47 @@ async def inspection_public_many(
             .where(ranked.c.rank == 1)
         )).all()
     }
+    missing_suggestion_ids = [
+        insp.id
+        for insp in inspections
+        if insp.suggested_scheduled_at is None
+        and insp.property_authorization_status == "reschedule_suggested"
+    ]
+    legacy_suggestions: dict[str, InspectionAccessAuthorization] = {}
+    if missing_suggestion_ids:
+        auth_rows = (
+            await db.scalars(
+                select(InspectionAccessAuthorization)
+                .where(
+                    InspectionAccessAuthorization.inspection_id.in_(missing_suggestion_ids),
+                    InspectionAccessAuthorization.suggested_scheduled_at.is_not(None),
+                )
+                .order_by(InspectionAccessAuthorization.created_at.desc())
+            )
+        ).all()
+        for row in auth_rows:
+            legacy_suggestions.setdefault(row.inspection_id, row)
+
+    inspector_chats: dict[str, str] = {}
+    actor_roles: dict[str, str | None] = {}
+    if user is not None:
+        inspector_chats = await messaging_service.inspector_conversation_ids_for_viewer(
+            db, inspections=inspections, user=user, properties=properties
+        )
+        for insp in inspections:
+            actor_roles[insp.id] = await inspection_service.inspection_actor_role(db, insp, user)
+
     result = []
     for insp in inspections:
         pub = InspectionPublic.model_validate(insp)
+        legacy = legacy_suggestions.get(insp.id)
+        if legacy is not None and insp.suggested_scheduled_at is None:
+            pub.suggested_scheduled_at = legacy.suggested_scheduled_at
+            pub.suggested_by_user_id = pub.suggested_by_user_id or legacy.actor_user_id
+            pub.suggested_by_role = pub.suggested_by_role or legacy.actor_role
+            pub.suggested_note = pub.suggested_note or legacy.note
+            if (pub.reschedule_status or "none") == "none":
+                pub.reschedule_status = "pending"
         quote = quotes.get(insp.id)
         pub.latest_quote = QuotePublic.model_validate(quote) if quote else None
         pub.seeker_name = names.get(insp.seeker_id)
@@ -92,12 +133,42 @@ async def inspection_public_many(
             )
         for key, value in inspection_service.cancellation_fields(insp).items():
             setattr(pub, key, value)
+        actor_role = actor_roles.get(insp.id) if user is not None else None
+        schedule_view = insp
+        if pub.suggested_scheduled_at and insp.suggested_scheduled_at is None:
+            schedule_view = Inspection(
+                id=insp.id,
+                property_id=insp.property_id,
+                seeker_id=insp.seeker_id,
+                inspector_id=insp.inspector_id,
+                status=insp.status,
+                paid_at=insp.paid_at,
+                report_status=insp.report_status,
+                property_authorization_status=insp.property_authorization_status,
+                suggested_scheduled_at=pub.suggested_scheduled_at,
+                suggested_by_user_id=pub.suggested_by_user_id,
+                suggested_by_role=pub.suggested_by_role,
+                suggested_note=pub.suggested_note,
+                reschedule_status=pub.reschedule_status or "pending",
+            )
+        for key, value in inspection_service.reschedule_fields(
+            schedule_view, actor_role=actor_role, user_id=user.id if user else None
+        ).items():
+            setattr(pub, key, value)
+        paid_open = bool(insp.paid_at and insp.chat_unlocked and insp.status not in {"cancelled", "declined", "access_declined"})
+        pub.inspector_conversation_id = inspector_chats.get(insp.id)
+        pub.can_chat_inspector = bool(
+            paid_open
+            and actor_role in {"landlord", "agent", "admin", "inspector"}
+        )
         result.append(pub)
     return result
 
 
-async def inspection_public(db: AsyncSession, insp: Inspection) -> InspectionPublic:
-    return (await inspection_public_many(db, [insp]))[0]
+async def inspection_public(
+    db: AsyncSession, insp: Inspection, user: User | None = None
+) -> InspectionPublic:
+    return (await inspection_public_many(db, [insp], user=user))[0]
 
 
 async def _ensure_can_view(db: AsyncSession, inspection: Inspection, user: User) -> None:
@@ -146,7 +217,7 @@ async def decline_inquiry(inspection_id: str, db: AsyncSession = Depends(get_db)
     if user.role != "inspector" or job.inspector_id != user.id:
         raise ForbiddenError("Only the assigned inspector can decline this request")
     if job.status == "declined":
-        return await inspection_public(db, job)
+        return await inspection_public(db, job, user)
     if job.status != "requested" or job.paid_at:
         raise ConflictError("Only unquoted requests can be declined here")
     quote = await db.scalar(select(InspectionQuote.id).where(InspectionQuote.inspection_id == job.id).limit(1))
@@ -159,7 +230,7 @@ async def decline_inquiry(inspection_id: str, db: AsyncSession = Depends(get_db)
                         kind="inspection", link="/inspections"))
     await db.flush()
     await inspection_service.queue_inspection_updated(db, job)
-    return await inspection_public(db, job)
+    return await inspection_public(db, job, user)
 
 
 @router.post("/{inspection_id}/start", response_model=InspectionPublic)
@@ -175,7 +246,7 @@ async def start_visit(inspection_id: str, db: AsyncSession = Depends(get_db),
     job.status = "in_progress"
     await db.flush()
     await inspection_service.queue_inspection_updated(db, job)
-    return await inspection_public(db, job)
+    return await inspection_public(db, job, user)
 
 
 @router.post("/requests", response_model=InspectionPublic)
@@ -190,7 +261,7 @@ async def request_inspection(
     insp = await inspection_service.start_inspection_inquiry(
         db, user=user, property_id=body.property_id, inspector_id=inspector_id
     )
-    return await inspection_public(db, insp)
+    return await inspection_public(db, insp, user)
 
 
 @router.post("/quotes", response_model=QuotePublic)
@@ -246,7 +317,7 @@ async def cancel_inspection(
         inspection_id=inspection_id,
         reason=body.reason if body else None,
     )
-    return await inspection_public(db, insp)
+    return await inspection_public(db, insp, user)
 
 
 @router.post("/{inspection_id}/access", response_model=InspectionPublic)
@@ -264,7 +335,60 @@ async def access_decision(
         note=body.note,
         suggested_scheduled_at=body.suggested_scheduled_at,
     )
-    return await inspection_public(db, insp)
+    return await inspection_public(db, insp, user)
+
+
+@router.post("/{inspection_id}/suggest-time", response_model=InspectionPublic)
+async def suggest_time(
+    inspection_id: str,
+    body: SuggestTimeRequest,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> InspectionPublic:
+    suggested_at = inspection_service.parse_suggested_scheduled_at(
+        suggested_scheduled_at=body.suggested_scheduled_at,
+        suggested_date=body.suggested_date,
+        suggested_time=body.suggested_time,
+    )
+    insp = await inspection_service.suggest_inspection_time(
+        db,
+        user=user,
+        inspection_id=inspection_id,
+        suggested_scheduled_at=suggested_at,
+        note=body.note or body.reason,
+    )
+    return await inspection_public(db, insp, user)
+
+
+@router.post("/{inspection_id}/accept-suggested-time", response_model=InspectionPublic)
+async def accept_time(
+    inspection_id: str,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> InspectionPublic:
+    insp = await inspection_service.accept_suggested_time(
+        db, user=user, inspection_id=inspection_id
+    )
+    return await inspection_public(db, insp, user)
+
+
+@router.post("/{inspection_id}/chat-inspector", response_model=ConversationOut)
+async def chat_inspector(
+    inspection_id: str,
+    body: ChatInspectorRequest | None = None,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    inspection = await db.get(Inspection, inspection_id, with_for_update=True)
+    if not inspection:
+        raise NotFoundError("Inspection not found")
+    conv = await messaging_service.open_inspector_conversation(
+        db,
+        user=user,
+        inspection=inspection,
+        message=(body.message or body.body) if body else None,
+    )
+    return await _conversation_out(db, conv, user)
 
 
 @router.post("/{inspection_id}/report")
@@ -301,7 +425,7 @@ async def my_inspections(
             return []
     result = await db.execute(q.order_by(Inspection.created_at.desc()).limit(100))
     inspections = list(result.scalars().all())
-    return await inspection_public_many(db, inspections)
+    return await inspection_public_many(db, inspections, user=user)
 
 
 # NOTE: defined before GET /{inspection_id} for clarity; FastAPI matches the
@@ -344,7 +468,7 @@ async def get_inspection(
     if not inspection:
         raise NotFoundError("Inspection not found")
     await _ensure_can_view(db, inspection, user)
-    return await inspection_public(db, inspection)
+    return await inspection_public(db, inspection, user)
 
 
 

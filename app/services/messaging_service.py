@@ -55,6 +55,168 @@ async def ensure_inspection_conversation(
     return conv
 
 
+INSPECTOR_CHAT_CONTEXT = "inspection"
+
+
+async def find_inspector_conversation(
+    db: AsyncSession,
+    *,
+    inspection_id: str,
+    manager_id: str,
+    inspector_id: str,
+) -> Conversation | None:
+    """Dedicated landlord/agent ↔ inspector thread for one inspection."""
+    manager = aliased(ConversationParticipant)
+    inspector = aliased(ConversationParticipant)
+    result = await db.execute(
+        select(Conversation)
+        .join(manager, manager.conversation_id == Conversation.id)
+        .join(inspector, inspector.conversation_id == Conversation.id)
+        .where(
+            Conversation.context == INSPECTOR_CHAT_CONTEXT,
+            Conversation.inspection_id == inspection_id,
+            manager.user_id == manager_id,
+            inspector.user_id == inspector_id,
+        )
+        .order_by(Conversation.created_at.asc())
+    )
+    for conv in result.scalars().all():
+        participant_ids = set(
+            await db.scalars(
+                select(ConversationParticipant.user_id).where(
+                    ConversationParticipant.conversation_id == conv.id
+                )
+            )
+        )
+        if participant_ids == {manager_id, inspector_id}:
+            return conv
+    return None
+
+
+async def inspector_conversation_ids_for_viewer(
+    db: AsyncSession,
+    *,
+    inspections: list[Inspection],
+    user: User,
+    properties: dict[str, Property],
+) -> dict[str, str]:
+    """Map inspection id → dedicated inspector chat id for this viewer."""
+    if not inspections:
+        return {}
+    inspection_ids = [insp.id for insp in inspections]
+    rows = (
+        await db.execute(
+            select(Conversation, ConversationParticipant.user_id)
+            .join(
+                ConversationParticipant,
+                ConversationParticipant.conversation_id == Conversation.id,
+            )
+            .where(
+                Conversation.context == INSPECTOR_CHAT_CONTEXT,
+                Conversation.inspection_id.in_(inspection_ids),
+            )
+        )
+    ).all()
+    participants: dict[str, set[str]] = {}
+    conversations: dict[str, Conversation] = {}
+    for conv, participant_id in rows:
+        conversations[conv.id] = conv
+        participants.setdefault(conv.id, set()).add(participant_id)
+
+    found: dict[str, str] = {}
+    inspections_by_id = {insp.id: insp for insp in inspections}
+    for conv_id, member_ids in participants.items():
+        conv = conversations[conv_id]
+        inspection = inspections_by_id.get(conv.inspection_id or "")
+        if inspection is None:
+            continue
+        if inspection.conversation_id and conv.id == inspection.conversation_id:
+            continue
+        if inspection.inspector_id not in member_ids or user.id not in member_ids:
+            continue
+        if inspection.seeker_id in member_ids:
+            continue
+        prop = properties.get(inspection.property_id)
+        manager_ids = set()
+        if prop:
+            manager_ids.add(prop.owner_user_id)
+            if prop.agent_user_id:
+                manager_ids.add(prop.agent_user_id)
+        if user.role == "inspector":
+            if member_ids - {inspection.inspector_id} <= manager_ids or not manager_ids:
+                found.setdefault(inspection.id, conv.id)
+            continue
+        if member_ids == {user.id, inspection.inspector_id}:
+            found[inspection.id] = conv.id
+    return found
+
+
+async def open_inspector_conversation(
+    db: AsyncSession,
+    *,
+    user: User,
+    inspection: Inspection,
+    message: str | None = None,
+) -> Conversation:
+    """Find or create the landlord/agent ↔ inspector chat for an inspection."""
+    from app.core.permissions import can_manage_property
+    from app.services.realtime import queue_event
+
+    prop = await db.get(Property, inspection.property_id)
+    if not prop:
+        raise NotFoundError("Property not found")
+    if not can_manage_property(
+        role=user.role,
+        owner_id=prop.owner_user_id,
+        agent_id=prop.agent_user_id,
+        user_id=user.id,
+    ):
+        raise ForbiddenError("Only the landlord or managing agent can message the inspector")
+    if user.id == inspection.inspector_id:
+        raise ForbiddenError("The inspector cannot open this chat with themselves")
+    if not inspection.paid_at or not inspection.chat_unlocked:
+        raise ConflictError("Inspector chat unlocks after the inspection payment is completed")
+    if inspection.status in {"cancelled", "declined", "access_declined"}:
+        raise ConflictError("This inspection chat is closed")
+
+    existing = await find_inspector_conversation(
+        db,
+        inspection_id=inspection.id,
+        manager_id=user.id,
+        inspector_id=inspection.inspector_id,
+    )
+    created = existing is None
+    if existing is None:
+        conv = Conversation(
+            context=INSPECTOR_CHAT_CONTEXT,
+            property_id=inspection.property_id,
+            inspection_id=inspection.id,
+            restricted=False,
+        )
+        db.add(conv)
+        await db.flush()
+        db.add(ConversationParticipant(conversation_id=conv.id, user_id=user.id))
+        db.add(ConversationParticipant(conversation_id=conv.id, user_id=inspection.inspector_id))
+        await db.flush()
+    else:
+        conv = existing
+        conv.restricted = False
+
+    greeting = (message or "").strip()
+    if greeting:
+        await send_message(db, user=user, conversation_id=conv.id, body=greeting)
+    elif created:
+        queue_event(
+            db,
+            [user.id, inspection.inspector_id],
+            "conversation.updated",
+            {"id": conv.id},
+        )
+    await db.flush()
+    return conv
+
+
+
 async def _find_rental_conversation(
     db: AsyncSession,
     *,

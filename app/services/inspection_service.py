@@ -77,6 +77,17 @@ PRE_AUTHORIZATION_PAID_STATUSES = {
 
 PRE_AUTHORIZATION_ACCESS = {"pending", "reschedule_suggested", "not_required"}
 
+SUGGESTABLE_STATUSES = {
+    "awaiting_property_authorization",
+    "confirmed",
+    "scheduled",
+}
+
+PROPERTY_SIDE_ROLES = {"landlord", "agent", "admin"}
+RESCHEDULE_PENDING = "pending"
+RESCHEDULE_ACCEPTED = "accepted"
+RESCHEDULE_NONE = "none"
+
 
 async def start_inspection_inquiry(
     db: AsyncSession,
@@ -338,12 +349,21 @@ async def decide_access(
                     payment.status = "refund_pending"
                 inspection.payout_status = "not_applicable"
     elif decision == "suggest_time":
-        auth.status = "reschedule_suggested"
-        inspection.property_authorization_status = "reschedule_suggested"
         if not suggested_scheduled_at:
             raise ValidationAppError("suggested_scheduled_at required")
+        await apply_time_suggestion(
+            db,
+            inspection=inspection,
+            user=user,
+            suggested_scheduled_at=suggested_scheduled_at,
+            note=note,
+            auth=auth,
+        )
+        return inspection
     else:
         raise ValidationAppError("decision must be approve, decline, or suggest_time")
+    if decision == "approve":
+        clear_pending_reschedule(inspection)
     db.add(auth)
     db.add(
         Notification(
@@ -360,6 +380,17 @@ async def decide_access(
                 user_id=inspection.seeker_id,
                 title=("Inspection refunded — access declined" if payment and payment.provider == "mock" else "Inspection refund requested — access declined"),
                 body="Property access was declined; your inspection payment is being refunded.",
+                kind="inspection",
+                link="/inspections",
+            )
+        )
+        clear_pending_reschedule(inspection)
+    elif decision == "approve":
+        db.add(
+            Notification(
+                user_id=inspection.seeker_id,
+                title="Property access approved",
+                body="The property owner approved access for your inspection.",
                 kind="inspection",
                 link="/inspections",
             )
@@ -500,6 +531,7 @@ async def cancel_inspection(
     inspection.payout_status = "not_applicable"
     if inspection.property_authorization_status in {"pending", "reschedule_suggested"}:
         inspection.property_authorization_status = "declined"
+    clear_pending_reschedule(inspection)
 
     payment = await captured_inspection_payment(db, inspection.id) if inspection.paid_at else None
     refund = None
@@ -538,5 +570,312 @@ async def cancel_inspection(
     await db.flush()
     await queue_inspection_updated(db, inspection)
     return inspection
+
+
+def clear_pending_reschedule(inspection: Inspection) -> None:
+    if (inspection.reschedule_status or RESCHEDULE_NONE) == RESCHEDULE_PENDING:
+        inspection.reschedule_status = RESCHEDULE_NONE
+
+
+def _aware(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value
+
+
+def split_suggested_datetime(value: datetime | None) -> tuple[str | None, str | None]:
+    if value is None:
+        return None, None
+    stamp = _aware(value)
+    return stamp.date().isoformat(), stamp.timetz().replace(tzinfo=None).isoformat(timespec="seconds")
+
+
+def parse_suggested_scheduled_at(
+    *,
+    suggested_scheduled_at: datetime | None = None,
+    suggested_date: str | None = None,
+    suggested_time: str | None = None,
+) -> datetime:
+    if suggested_scheduled_at is not None:
+        return _aware(suggested_scheduled_at)
+    date_part = (suggested_date or "").strip()
+    time_part = (suggested_time or "").strip()
+    if not date_part or not time_part:
+        raise ValidationAppError("suggested_scheduled_at or suggested_date and suggested_time required")
+    try:
+        if len(time_part) == 5:
+            time_part = f"{time_part}:00"
+        parsed = datetime.fromisoformat(f"{date_part}T{time_part}")
+    except ValueError as exc:
+        raise ValidationAppError("suggested_date and suggested_time must be ISO date and time") from exc
+    return _aware(parsed)
+
+
+async def inspection_actor_role(db: AsyncSession, inspection: Inspection, user: User) -> str | None:
+    if user.role == "admin":
+        return "admin"
+    if can_act_on_inspection_as_client(role=user.role, seeker_id=inspection.seeker_id, user_id=user.id):
+        return user.role
+    if can_act_on_inspection_as_inspector(role=user.role, inspector_id=inspection.inspector_id, user_id=user.id):
+        return "inspector"
+    prop = await db.get(Property, inspection.property_id)
+    if prop and can_manage_property(
+        role=user.role,
+        owner_id=prop.owner_user_id,
+        agent_id=prop.agent_user_id,
+        user_id=user.id,
+    ):
+        return user.role
+    return None
+
+
+def inspection_can_suggest_time(inspection: Inspection, actor_role: str | None) -> bool:
+    if not actor_role or not inspection.paid_at:
+        return False
+    if inspection.status not in SUGGESTABLE_STATUSES:
+        return False
+    if inspection.report_status == "ready":
+        return False
+    return True
+
+
+def inspection_can_accept_suggested_time(
+    inspection: Inspection, actor_role: str | None, user_id: str | None
+) -> bool:
+    if not actor_role or not user_id:
+        return False
+    if (inspection.reschedule_status or RESCHEDULE_NONE) != RESCHEDULE_PENDING:
+        return False
+    if not inspection.suggested_scheduled_at:
+        return False
+    if inspection.status not in SUGGESTABLE_STATUSES:
+        return False
+    if inspection.suggested_by_user_id and inspection.suggested_by_user_id == user_id:
+        return False
+    suggested_by = inspection.suggested_by_role or ""
+    if suggested_by in PROPERTY_SIDE_ROLES:
+        return actor_role in {"inspector", "student", "seeker"}
+    if actor_role in PROPERTY_SIDE_ROLES:
+        return True
+    if suggested_by == "inspector":
+        return actor_role in {"student", "seeker"}
+    if suggested_by in {"student", "seeker"}:
+        return actor_role == "inspector"
+    return actor_role != suggested_by
+
+
+def reschedule_fields(
+    inspection: Inspection, *, actor_role: str | None = None, user_id: str | None = None
+) -> dict:
+    suggested_at = inspection.suggested_scheduled_at
+    status = inspection.reschedule_status or RESCHEDULE_NONE
+    if (
+        suggested_at is None
+        and inspection.property_authorization_status == "reschedule_suggested"
+        and status == RESCHEDULE_NONE
+    ):
+        status = RESCHEDULE_PENDING
+    suggested_date, suggested_time = split_suggested_datetime(suggested_at)
+    pending = status == RESCHEDULE_PENDING and suggested_at is not None
+    can_accept = False
+    if pending:
+        can_accept = inspection_can_accept_suggested_time(inspection, actor_role, user_id)
+        if (
+            not can_accept
+            and inspection.reschedule_status != RESCHEDULE_PENDING
+            and actor_role in {"inspector", "student", "seeker"}
+        ):
+            can_accept = True
+    return {
+        "suggested_scheduled_at": suggested_at,
+        "suggested_date": suggested_date,
+        "suggested_time": suggested_time,
+        "suggested_by_user_id": inspection.suggested_by_user_id,
+        "suggested_by_role": inspection.suggested_by_role,
+        "suggested_note": inspection.suggested_note,
+        "reschedule_status": status,
+        "can_suggest_time": inspection_can_suggest_time(inspection, actor_role),
+        "can_accept_suggested_time": can_accept,
+    }
+
+
+async def _notify_inspection_participants(
+    db: AsyncSession,
+    inspection: Inspection,
+    *,
+    actor_id: str,
+    title: str,
+    body: str,
+) -> None:
+    recipients = await inspection_audience(db, inspection)
+    recipients.discard(actor_id)
+    for recipient_id in recipients:
+        db.add(
+            Notification(
+                user_id=recipient_id,
+                title=title,
+                body=body,
+                kind="inspection",
+                link="/inspections",
+            )
+        )
+
+
+async def apply_time_suggestion(
+    db: AsyncSession,
+    *,
+    inspection: Inspection,
+    user: User,
+    suggested_scheduled_at: datetime,
+    note: str | None = None,
+    auth: InspectionAccessAuthorization | None = None,
+) -> Inspection:
+    actor_role = await inspection_actor_role(db, inspection, user)
+    if not actor_role:
+        raise ForbiddenError("Not allowed to suggest a time for this inspection")
+    if not inspection_can_suggest_time(inspection, actor_role):
+        raise ConflictError("This inspection is not open for a time suggestion")
+
+    stamp = _aware(suggested_scheduled_at)
+    cleaned_note = (note or "").strip() or None
+    inspection.suggested_scheduled_at = stamp
+    inspection.suggested_by_user_id = user.id
+    inspection.suggested_by_role = actor_role
+    inspection.suggested_note = cleaned_note
+    inspection.reschedule_status = RESCHEDULE_PENDING
+    if inspection.status == "awaiting_property_authorization":
+        inspection.property_authorization_status = "reschedule_suggested"
+
+    if auth is None:
+        auth = InspectionAccessAuthorization(
+            inspection_id=inspection.id,
+            actor_user_id=user.id,
+            actor_role=actor_role,
+            status="reschedule_suggested",
+            note=cleaned_note,
+            suggested_scheduled_at=stamp,
+        )
+    else:
+        auth.status = "reschedule_suggested"
+        auth.note = cleaned_note
+        auth.suggested_scheduled_at = stamp
+    db.add(auth)
+
+    await _notify_inspection_participants(
+        db,
+        inspection,
+        actor_id=user.id,
+        title="Inspection time suggested",
+        body=f"A new inspection time was suggested: {stamp.isoformat()}.",
+    )
+    await db.flush()
+    await queue_inspection_updated(db, inspection)
+    return inspection
+
+
+async def suggest_inspection_time(
+    db: AsyncSession,
+    *,
+    user: User,
+    inspection_id: str,
+    suggested_scheduled_at: datetime,
+    note: str | None = None,
+) -> Inspection:
+    inspection = await db.get(Inspection, inspection_id, with_for_update=True)
+    if not inspection:
+        raise NotFoundError("Inspection not found")
+    return await apply_time_suggestion(
+        db,
+        inspection=inspection,
+        user=user,
+        suggested_scheduled_at=suggested_scheduled_at,
+        note=note,
+    )
+
+
+async def hydrate_legacy_suggestion(db: AsyncSession, inspection: Inspection) -> None:
+    if inspection.suggested_scheduled_at is not None:
+        return
+    if inspection.property_authorization_status != "reschedule_suggested":
+        return
+    row = await db.scalar(
+        select(InspectionAccessAuthorization)
+        .where(
+            InspectionAccessAuthorization.inspection_id == inspection.id,
+            InspectionAccessAuthorization.suggested_scheduled_at.is_not(None),
+        )
+        .order_by(InspectionAccessAuthorization.created_at.desc())
+        .limit(1)
+    )
+    if row is None:
+        return
+    inspection.suggested_scheduled_at = row.suggested_scheduled_at
+    inspection.suggested_by_user_id = inspection.suggested_by_user_id or row.actor_user_id
+    inspection.suggested_by_role = inspection.suggested_by_role or row.actor_role
+    inspection.suggested_note = inspection.suggested_note or row.note
+    if (inspection.reschedule_status or RESCHEDULE_NONE) == RESCHEDULE_NONE:
+        inspection.reschedule_status = RESCHEDULE_PENDING
+
+
+async def accept_suggested_time(
+    db: AsyncSession,
+    *,
+    user: User,
+    inspection_id: str,
+) -> Inspection:
+    inspection = await db.get(Inspection, inspection_id, with_for_update=True)
+    if not inspection:
+        raise NotFoundError("Inspection not found")
+    await hydrate_legacy_suggestion(db, inspection)
+    actor_role = await inspection_actor_role(db, inspection, user)
+    if not actor_role:
+        raise ForbiddenError("Not allowed to accept a suggested time for this inspection")
+    if (
+        inspection.suggested_scheduled_at
+        and inspection.property_authorization_status == "reschedule_suggested"
+        and (inspection.reschedule_status or RESCHEDULE_NONE) == RESCHEDULE_NONE
+    ):
+        inspection.reschedule_status = RESCHEDULE_PENDING
+        if not inspection.suggested_by_role:
+            inspection.suggested_by_role = "landlord"
+    if not inspection_can_accept_suggested_time(inspection, actor_role, user.id):
+        raise ConflictError("There is no suggested time waiting for your response")
+
+    suggested_at = inspection.suggested_scheduled_at
+    if suggested_at is None:
+        raise ConflictError("There is no suggested time waiting for your response")
+
+    inspection.scheduled_at = suggested_at
+    inspection.reschedule_status = RESCHEDULE_ACCEPTED
+    awaiting_auth = inspection.status == "awaiting_property_authorization" or (
+        inspection.property_authorization_status in {"pending", "reschedule_suggested"}
+    )
+    suggestion_from_property = (inspection.suggested_by_role or "") in PROPERTY_SIDE_ROLES
+    acceptor_is_property = actor_role in PROPERTY_SIDE_ROLES
+    if awaiting_auth and (suggestion_from_property or acceptor_is_property):
+        inspection.property_authorization_status = "approved"
+        inspection.status = "confirmed"
+        db.add(
+            InspectionAccessAuthorization(
+                inspection_id=inspection.id,
+                actor_user_id=inspection.suggested_by_user_id or user.id,
+                actor_role=inspection.suggested_by_role or actor_role,
+                status="approved",
+                note=inspection.suggested_note or "Suggested inspection time accepted",
+                suggested_scheduled_at=suggested_at,
+            )
+        )
+
+    await _notify_inspection_participants(
+        db,
+        inspection,
+        actor_id=user.id,
+        title="Suggested inspection time accepted",
+        body=f"The suggested inspection time was accepted: {_aware(suggested_at).isoformat()}.",
+    )
+    await db.flush()
+    await queue_inspection_updated(db, inspection)
+    return inspection
+
 
 
