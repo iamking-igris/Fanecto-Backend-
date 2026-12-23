@@ -19,7 +19,7 @@ from app.models.platform import Notification
 from app.models.property import Property
 from app.models.user import User
 from app.services.inspection_finance import calculate_inspection_fees
-from app.core.config import get_settings
+from app.services.inspection_refunds import captured_inspection_payment, record_full_refund
 import uuid
 
 
@@ -31,6 +31,25 @@ OPEN_INSPECTION_BLOCK = {
     "declined",
     "access_declined",
 }
+
+CANCELLABLE_STATUSES = {
+    "requested",
+    "payment_pending",
+    "paid",
+    "awaiting_confirmation",
+    "awaiting_property_authorization",
+    "confirmed",
+    "scheduled",
+    "in_progress",
+}
+
+PRE_AUTHORIZATION_PAID_STATUSES = {
+    "paid",
+    "awaiting_confirmation",
+    "awaiting_property_authorization",
+}
+
+PRE_AUTHORIZATION_ACCESS = {"pending", "reschedule_suggested", "not_required"}
 
 
 async def start_inspection_inquiry(
@@ -346,5 +365,124 @@ async def submit_report(
     )
     await db.flush()
     return report
+
+
+def inspection_is_cancelled(inspection: Inspection) -> bool:
+    return inspection.status == "cancelled"
+
+
+def inspection_can_cancel(inspection: Inspection) -> bool:
+    return inspection.status in CANCELLABLE_STATUSES and inspection.report_status != "ready"
+
+
+def inspection_full_refund_if_cancelled(inspection: Inspection) -> bool:
+    """Paid inspections still waiting on landlord/property authorization get 100% back."""
+    if not inspection.paid_at or inspection.status not in CANCELLABLE_STATUSES:
+        return False
+    if inspection.property_authorization_status == "approved":
+        return False
+    return (
+        inspection.status in PRE_AUTHORIZATION_PAID_STATUSES
+        or inspection.property_authorization_status in PRE_AUTHORIZATION_ACCESS
+    )
+
+
+def cancellation_fields(inspection: Inspection) -> dict:
+    cancelled = inspection_is_cancelled(inspection)
+    full_refund = inspection_full_refund_if_cancelled(inspection)
+    refund_recorded = bool(inspection.refund_status)
+    return {
+        "cancelled": cancelled,
+        "can_cancel": inspection_can_cancel(inspection),
+        "full_refund_if_cancelled": full_refund,
+        "refund_eligible": full_refund or (cancelled and refund_recorded),
+        "refund_amount": inspection.fee_total if (full_refund or (cancelled and refund_recorded)) else 0,
+        "cancelled_at": inspection.cancelled_at,
+        "cancellation_reason": inspection.cancellation_reason,
+    }
+
+
+async def user_can_cancel_inspection(db: AsyncSession, inspection: Inspection, user: User) -> bool:
+    if user.role == "admin":
+        return True
+    if can_act_on_inspection_as_client(role=user.role, seeker_id=inspection.seeker_id, user_id=user.id):
+        return True
+    if can_act_on_inspection_as_inspector(role=user.role, inspector_id=inspection.inspector_id, user_id=user.id):
+        return True
+    prop = await db.get(Property, inspection.property_id)
+    return bool(
+        prop
+        and can_manage_property(
+            role=user.role,
+            owner_id=prop.owner_user_id,
+            agent_id=prop.agent_user_id,
+            user_id=user.id,
+        )
+    )
+
+
+async def cancel_inspection(
+    db: AsyncSession,
+    *,
+    user: User,
+    inspection_id: str,
+    reason: str | None = None,
+) -> Inspection:
+    inspection = await db.get(Inspection, inspection_id, with_for_update=True)
+    if not inspection:
+        raise NotFoundError("Inspection not found")
+    if not await user_can_cancel_inspection(db, inspection, user):
+        raise ForbiddenError("Not allowed to cancel this inspection")
+    if inspection.status == "cancelled":
+        return inspection
+    if not inspection_can_cancel(inspection):
+        raise ConflictError("This inspection can no longer be cancelled")
+
+    now = datetime.now(timezone.utc)
+    refund_due = inspection_full_refund_if_cancelled(inspection)
+    inspection.status = "cancelled"
+    inspection.cancelled_at = now
+    inspection.cancellation_reason = (reason or "").strip() or f"{user.role} cancelled inspection"
+    inspection.chat_unlocked = False
+    inspection.payout_status = "not_applicable"
+    if inspection.property_authorization_status in {"pending", "reschedule_suggested"}:
+        inspection.property_authorization_status = "declined"
+
+    payment = await captured_inspection_payment(db, inspection.id) if inspection.paid_at else None
+    refund = None
+    if refund_due and payment:
+        refund = await record_full_refund(
+            db,
+            inspection=inspection,
+            payment=payment,
+            reason="cancelled_before_property_authorization",
+        )
+    elif not inspection.paid_at:
+        inspection.refund_status = inspection.refund_status or "not_applicable"
+
+    recipients = {inspection.seeker_id, inspection.inspector_id}
+    prop = await db.get(Property, inspection.property_id)
+    if prop:
+        recipients.add(prop.owner_user_id)
+        if prop.agent_user_id:
+            recipients.add(prop.agent_user_id)
+    recipients.discard(user.id)
+    refund_note = (
+        " A full refund of the inspection payment has been recorded."
+        if refund
+        else ""
+    )
+    for user_id in recipients:
+        db.add(
+            Notification(
+                user_id=user_id,
+                title="Inspection cancelled",
+                body=f"The inspection was cancelled.{refund_note}",
+                kind="inspection",
+                link="/inspections",
+            )
+        )
+    await db.flush()
+    return inspection
 
 

@@ -530,7 +530,7 @@ async def confirm_refund_status(db, r, p, status):
         p.status = "refunded"
     if p.inspection_id:
         job = await db.get(Inspection, p.inspection_id)
-        if job and job.status == "access_declined":
+        if job and job.status in {"access_declined", "cancelled"}:
             job.refund_status = {"processed": "refunded", "needs-attention": "under_review", "processing": "under_review"}.get(status, status)
     if status == "processed":
         db.add(Notification(user_id=p.payer_id, title="Refund processed",

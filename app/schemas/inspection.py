@@ -54,6 +54,13 @@ class InspectionPublic(BaseModel):
     property_summary: InspectionPropertySummary | None = None
     seeker_name: str | None = None
     inspector_name: str | None = None
+    cancelled_at: datetime | None = None
+    cancellation_reason: str | None = None
+    cancelled: bool = False
+    can_cancel: bool = False
+    full_refund_if_cancelled: bool = False
+    refund_eligible: bool = False
+    refund_amount: int = 0
 
     model_config = {"from_attributes": True}
 
@@ -89,4 +96,8 @@ class AccessDecisionRequest(BaseModel):
 
 class ReportSubmitRequest(BaseModel):
     body: dict
+
+
+class InspectionCancelRequest(BaseModel):
+    reason: str | None = Field(default=None, max_length=500)
 

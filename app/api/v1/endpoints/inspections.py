@@ -20,6 +20,7 @@ from app.schemas.inspection import (
     AccessDecisionRequest,
     InspectionPublic,
     InspectionPropertySummary,
+    InspectionCancelRequest,
     InspectionQuoteCreate,
     InspectionRequestCreate,
     QuotePublic,
@@ -89,6 +90,8 @@ async def inspection_public_many(
                 cover_url=stored_object_url(cover) if cover else None,
                 listing_available=prop.status == "published" and prop.deleted_at is None and prop.available_units > 0,
             )
+        for key, value in inspection_service.cancellation_fields(insp).items():
+            setattr(pub, key, value)
         result.append(pub)
     return result
 
@@ -223,6 +226,22 @@ async def pay_quote(
 ) -> dict:
     # Idempotency is derived from the quote, never a client-supplied key.
     return await hosted_collection.inspection_checkout(db, user, quote_id)
+
+
+@router.post("/{inspection_id}/cancel", response_model=InspectionPublic)
+async def cancel_inspection(
+    inspection_id: str,
+    body: InspectionCancelRequest | None = None,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> InspectionPublic:
+    insp = await inspection_service.cancel_inspection(
+        db,
+        user=user,
+        inspection_id=inspection_id,
+        reason=body.reason if body else None,
+    )
+    return await inspection_public(db, insp)
 
 
 @router.post("/{inspection_id}/access", response_model=InspectionPublic)
