@@ -529,9 +529,50 @@ async def review(user=Depends(admin), db=Depends(get_db)):
     refunds = await db.execute(select(Refund, Payment).join(Payment, Payment.id == Refund.payment_id)
         .where(Payment.provider.in_(payment_providers()), Refund.status.in_(["initiated", "processing", "needs-attention", "failed"]))
         .order_by(Refund.created_at.desc()))
-    return dict(mode=payout_mode(), items=items, history=[receipt(t) for t in rows],
-                refunds=[dict(id=r.id, payment=p.id, reference=p.provider_reference,
-                              amount=r.amount, status=r.status, reason=r.reason) for r,p in refunds])
+    from app.services.admin_display import naira, short_name, user_card, user_name
+
+    refund_rows = list(refunds)
+    history_rows = list(rows)
+    payment_ids = {item["payment"] for item in items}
+    payments_by_id = {}
+    if payment_ids:
+        payments_by_id = {
+            payment.id: payment
+            for payment in (await db.scalars(select(Payment).where(Payment.id.in_(payment_ids)))).all()
+        }
+    user_ids = {p.payer_id for _, p in refund_rows}
+    user_ids.update(t.uid for t in history_rows)
+    for item in items:
+        payment = payments_by_id.get(item["payment"])
+        if payment:
+            user_ids.add(payment.payer_id)
+            item["payer_id"] = payment.payer_id
+    people = {}
+    if user_ids:
+        people = {u.id: u for u in (await db.scalars(select(User).where(User.id.in_(user_ids)))).all()}
+    for item in items:
+        payer = people.get(item.get("payer_id"))
+        item["payer"] = user_card(payer, item.get("payer_id"))
+        item["title"] = f"{naira(item['amount'])} {item['kind']} payout"
+        item["subtitle"] = user_name(payer) if payer else None
+    history = []
+    for t in history_rows:
+        row = receipt(t)
+        recipient = people.get(t.uid)
+        row["recipient"] = user_card(recipient, t.uid)
+        row["title"] = f"{naira(t.amount)} to {short_name(recipient)}"
+        history.append(row)
+    refund_payload = []
+    for r, p in refund_rows:
+        payer = people.get(p.payer_id)
+        refund_payload.append(dict(
+            id=r.id, payment=p.id, reference=p.provider_reference,
+            amount=r.amount, status=r.status, reason=r.reason,
+            payer=user_card(payer, p.payer_id),
+            title=f"{naira(r.amount)} refund to {short_name(payer)}",
+            subtitle=user_name(payer),
+        ))
+    return dict(mode=payout_mode(), items=items, history=history, refunds=refund_payload)
 
 
 class Approval(BaseModel):

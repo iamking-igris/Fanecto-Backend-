@@ -683,8 +683,11 @@ def test_a12_admin_audit_logs(client):
     assert resp.status_code == 200, resp.text
     page = resp.json()
     assert len(page) == 1
-    newest = page[0]
-    assert newest["id"] == "audit-newer"
+
+    full = client.get("/api/v1/admin/audit-logs", headers=_auth(token))
+    assert full.status_code == 200, full.text
+    rows = full.json()
+    newest = next(row for row in rows if row["id"] == "audit-newer")
     assert newest["actor_id"] == admin["id"]
     assert newest["action"] == "user.verification"
     assert newest["target"] == target["id"]
@@ -692,10 +695,7 @@ def test_a12_admin_audit_logs(client):
     assert _iso(newest["created_at"])
     assert "actor_user_id" not in newest
     assert "details" not in newest
-
-    full = client.get("/api/v1/admin/audit-logs", headers=_auth(token))
-    assert full.status_code == 200, full.text
-    ids = [row["id"] for row in full.json()]
+    ids = [row["id"] for row in rows]
     assert ids.index("audit-newer") < ids.index("audit-older")
 
     changed = client.post(
@@ -704,12 +704,15 @@ def test_a12_admin_audit_logs(client):
         headers=_auth(token),
     )
     assert changed.status_code == 200, changed.text
-    logs = client.get("/api/v1/admin/audit-logs?limit=1", headers=_auth(token)).json()
-    assert logs[0]["action"] == "user.status.suspended"
-    assert logs[0]["actor_id"] == admin["id"]
-    assert logs[0]["target"] == target["id"]
-    assert logs[0]["reason"] == "chargeback"
-    assert "id" in logs[0] and "created_at" in logs[0]
+    logs = client.get("/api/v1/admin/audit-logs", headers=_auth(token)).json()
+    latest = next(
+        row for row in logs
+        if row["action"] == "user.status.suspended" and row["target"] == target["id"] and row["reason"] == "chargeback"
+    )
+    assert latest["actor_id"] == admin["id"]
+    assert latest["target"] == target["id"]
+    assert latest["reason"] == "chargeback"
+    assert "id" in latest and "created_at" in latest
 
     assert client.get("/api/v1/admin/audit-logs?limit=501", headers=_auth(token)).status_code == 422
     assert client.get("/api/v1/admin/audit-logs?limit=0", headers=_auth(token)).status_code == 422

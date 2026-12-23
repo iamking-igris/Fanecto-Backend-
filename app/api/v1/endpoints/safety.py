@@ -12,16 +12,23 @@ from app.models.messaging import RentalIncident as Case
 from app.models.platform import AuditLog, Notification
 from app.models.user import User
 from app.services import rental_safety
+from app.services.admin_display import user_card
 from app.services.rental_safety import history, standing, summary
 
 router = APIRouter(tags=["rental safety"])
 
 
 def view(user, rows):
-    return dict(id=user.id, name=user.display_name, **standing(rows),
+    payload = dict(id=user.id, name=user.display_name, **standing(rows),
                 cases=[dict(id=r.id, reason=r.reason, source=r.source, state=r.state,
                             created=r.created, evidence=r.evidence, appeal=r.appeal,
                             resolution=r.resolution) for r in rows])
+    payload["email"] = user.email
+    payload["role"] = user.role
+    payload["title"] = user.display_name
+    payload["subtitle"] = user.email
+    payload["display"] = {"user": user_card(user)}
+    return payload
 
 
 @router.get("/messages/standing")
