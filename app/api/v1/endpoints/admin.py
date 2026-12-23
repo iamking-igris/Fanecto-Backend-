@@ -109,6 +109,8 @@ from sqlalchemy import select, func, or_, cast, String
 from pydantic import Field
 from app.models.platform import AuditLog, Review, SupportTicket, AgentAgreement, RentPaymentRequest
 from app.models.payment import Payment, Refund, PayoutAccount
+from app.models.messaging import Conversation
+from app.models.platform import Notification
 from app.models.property import Property
 from app.models.inspection import Inspection, InspectionQuote
 from app.models.roommate import RoommateListing, RoommateConnection
@@ -116,13 +118,21 @@ from app.core.config import get_settings
 
 RESOURCES = {
     "people": (User, "display_name role account_status verification_status fanecto_verified"),
+    "users": (User, "display_name email role account_status verification_status fanecto_verified"),
+    "identity": (User, "display_name role verification_status"),
+    "badges": (User, "display_name role account_status verification_status fanecto_verified"),
+    "agents": (User, "display_name role account_status verification_status fanecto_verified"),
+    "admins": (User, "display_name role account_status"),
+    "suspended": (User, "display_name role account_status"),
+    "communications": (Conversation, "context property_id inspection_id restricted"),
+    "announcements": (AuditLog, "actor_id action target reason"),
     "listings": (Property, "title status verification_status owner_user_id"),
     "inspections": (Inspection, "status property_id inspector_id property_authorization_status report_status payout_status"),
     "quotes": (InspectionQuote, "status inspection_id total_payable"),
     "agreements": (AgentAgreement, "status landlord_id agent_id"),
     "rooms": (RoommateListing, "title status"),
     "connections": (RoommateConnection, "status"),
-    "payments": (Payment, "amount status payer_id property_id inspection_id"),
+    "payments": (Payment, "amount status kind provider fanecto_fee payer_id property_id inspection_id"),
     "rent": (RentPaymentRequest, "status property_id"),
     "refunds": (Refund, "amount status payment_id"),
     "payouts": (PayoutAccount, "status user_id"),
@@ -133,11 +143,18 @@ RESOURCES = {
 
 
 def controls(kind, item):
-    if kind == "people" and item.role in ("landlord", "agent", "inspector"):
+    if kind in ("people", "badges") and item.role in ("landlord", "agent", "inspector"):
         if item.fanecto_verified:
             return {"revoke": ("fanecto_verified", False)}
         if item.account_status == "active":
             return {"award": ("fanecto_verified", True)}
+    if kind in ("users", "agents", "suspended") and item.role != "admin":
+        if item.account_status == "active":
+            return {"suspend": ("account_status", "suspended"), "restrict": ("account_status", "restricted")}
+        if item.account_status in ("suspended", "restricted"):
+            return {"restore access": ("account_status", "active")}
+    if kind == "identity" and item.verification_status == "pending":
+        return {"reject": ("verification_status", "rejected"), **({"approve": ("verification_status", "verified")} if item.identity_document_object_key else {})}
     if kind == "reviews":
         return {"restore" if item.hidden else "hide": ("hidden", not item.hidden)}
     if kind == "rooms" and item.status == "active":
@@ -160,9 +177,26 @@ def resource(kind):
 
 @router.get("/operations/{kind}")
 async def queue(kind: str, page: int = Query(0, ge=0), q: str = Query("", max_length=100),
+                role: str = Query("", max_length=32), status: str = Query("", max_length=32),
                 db: AsyncSession = Depends(get_db), admin: User = Depends(require_roles("admin"))):
     model, fields = resource(kind)
     stmt = select(model)
+    if kind == "identity":
+        stmt = stmt.where(User.verification_status != "unverified")
+    elif kind == "badges":
+        stmt = stmt.where(User.role.in_(["landlord", "agent", "inspector"]))
+    elif kind == "agents":
+        stmt = stmt.where(User.role == "agent")
+    elif kind == "admins":
+        stmt = stmt.where(User.role == "admin")
+    elif kind == "suspended":
+        stmt = stmt.where(User.account_status != "active")
+    elif kind == "announcements":
+        stmt = stmt.where(AuditLog.action == "announcement.publish")
+    if model is User and role:
+        stmt = stmt.where(User.role == role)
+    if model is User and status:
+        stmt = stmt.where((User.verification_status if kind == "identity" else User.account_status) == status)
     if q.strip():
         stmt = stmt.where(or_(*(cast(getattr(model, f), String).icontains(q.strip(), autoescape=True)
                                 for f in ["id", *fields])))
@@ -170,7 +204,7 @@ async def queue(kind: str, page: int = Query(0, ge=0), q: str = Query("", max_le
     rows = (await db.scalars(stmt.order_by(model.created_at.desc(), model.id).offset(page * 20).limit(20))).all()
     return {"total": total, "items": [
         {"id": row.id, "date": row.created_at, "actions": list(controls(kind, row)),
-         "fields": {f: getattr(row, f) for f in fields}} for row in rows]}
+         "fields": {**{f: getattr(row, f) for f in fields}, **({"document_on_file": bool(row.identity_document_object_key)} if kind == "identity" else {})}} for row in rows]}
 
 
 class Decision(BaseModel):
@@ -187,10 +221,20 @@ async def decide(kind: str, uid: str, body: Decision, db: AsyncSession = Depends
     row = await db.scalar(select(model).where(model.id == uid).with_for_update())
     if row is None:
         raise HTTPException(404, "Record missing")
+    if kind == "agents" and row.role != "agent":
+        raise HTTPException(404, "Agent missing")
+    if kind == "suspended" and row.account_status == "active":
+        raise HTTPException(409, "Account already active")
     change = controls(kind, row).get(body.action)
     if change is None:
         raise HTTPException(409, "Action unavailable. Refresh the queue.")
-    setattr(row, *change)
+    if kind in ("users", "agents", "suspended"):
+        await admin_service.set_user_status(db, admin=admin, user_id=uid, status=change[1], reason=body.reason.strip())
+        return {"id": uid, "action": body.action}
+    if kind == "identity":
+        await admin_service.set_verification(db, admin=admin, user_id=uid, verification_status=change[1])
+    else:
+        setattr(row, *change)
     db.add(AuditLog(actor_id=admin.id, action=f"{kind}.{body.action}", target=uid, reason=body.reason.strip()))
     await db.flush()
     return {"id": uid, "action": body.action}
@@ -240,3 +284,69 @@ async def diagnose(service: str, db: AsyncSession = Depends(get_db),
         result = "No supported email adapter configured · set EMAIL_PROVIDER=resend and sender credentials"
     db.add(AuditLog(actor_id=admin.id, action="diagnostic." + service, target=service, reason=result))
     return {"result": result, "ms": round((time.monotonic() - start) * 1000), "at": now}
+
+@router.get("/metrics")
+async def metrics(db: AsyncSession = Depends(get_db), admin: User = Depends(require_roles("admin"))):
+    async def grouped(model, col):
+        return {str(key): count for key, count in (await db.execute(select(col, func.count()).group_by(col))).all()}
+    revenue = (await db.execute(select(Payment.provider, Payment.status, func.count(),
+        func.coalesce(func.sum(Payment.amount), 0), func.coalesce(func.sum(Payment.fanecto_fee), 0))
+        .group_by(Payment.provider, Payment.status))).all()
+    return {"roles": await grouped(User, User.role), "verification": await grouped(User, User.verification_status),
+            "listings": await grouped(Property, Property.status), "inspections": await grouped(Inspection, Inspection.status),
+            "support": await grouped(SupportTicket, SupportTicket.status), "payments": await grouped(Payment, Payment.status),
+            "refunds": await grouped(Refund, Refund.status),
+            "revenue": [{"provider": provider or "unspecified", "status": status, "count": count,
+                         "amount": amount, "fee": fee} for provider, status, count, amount, fee in revenue]}
+
+
+@router.get("/configuration")
+async def configuration(admin: User = Depends(require_roles("admin"))):
+    cfg = get_settings()
+    return {"email_provider": cfg.email_provider or "not configured", "payment_provider": cfg.payment_provider or "not configured",
+            "rent_checkout": cfg.rent_checkout, "payout_test_enabled": cfg.payout_test_enabled,
+            "payout_live_enabled": cfg.payout_live_enabled, "rental_fee_rate": cfg.rental_fee_rate,
+            "inspection_platform_rate": cfg.inspection_platform_rate, "roommate_connection_fee_ngn": cfg.roommate_connection_fee_ngn,
+            "transport_split_policy": cfg.transport_split_policy}
+
+
+class AnnouncementBody(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
+    message: str = Field(min_length=1, max_length=1000)
+    audience: str
+    confirmed: bool = False
+
+
+@router.post("/announcements")
+async def announce(body: AnnouncementBody, db: AsyncSession = Depends(get_db), admin: User = Depends(require_roles("admin"))):
+    if not body.confirmed or not body.title.strip() or not body.message.strip():
+        raise HTTPException(422, "Confirm the announcement and enter a title and message")
+    if body.audience not in {"all", "student", "seeker", "landlord", "agent", "inspector"}:
+        raise HTTPException(422, "Invalid audience")
+    stmt = select(User.id).where(User.account_status == "active", User.role != "admin")
+    if body.audience != "all":
+        stmt = stmt.where(User.role == body.audience)
+    ids = (await db.scalars(stmt.limit(5001))).all()
+    if len(ids) > 5000:
+        raise HTTPException(409, "Audience exceeds 5000. Use a smaller audience.")
+    if not ids:
+        raise HTTPException(409, "No eligible recipients")
+    db.add_all([Notification(user_id=uid, title=body.title.strip(), body=body.message.strip(), kind="announcement") for uid in ids])
+    db.add(AuditLog(actor_id=admin.id, action="announcement.publish", target=body.title.strip(),
+                    reason=f"{body.audience} · {len(ids)} recipients"))
+    await db.flush()
+    return {"recipients": len(ids)}
+
+@router.post("/identity/{uid}/document")
+async def identity_document(uid: str, db: AsyncSession = Depends(get_db), admin: User = Depends(require_roles("admin"))):
+    from app.api.v1.endpoints.uploads import _parse_key, _access_payload, _require_reader
+    row = await db.get(User, uid)
+    if not row or not row.identity_document_object_key:
+        raise HTTPException(404, "No document on file")
+    parsed = _parse_key(row.identity_document_object_key)
+    _require_reader(parsed, admin)
+    if parsed.policy.public or parsed.purpose != "id_document" or parsed.owner_id != uid:
+        raise HTTPException(409, "Identity document must be private and owned by the account")
+    payload = await _access_payload(parsed)
+    db.add(AuditLog(actor_id=admin.id, action="identity.document.view", target=uid))
+    return {"url": payload["url"]}

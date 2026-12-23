@@ -56,6 +56,8 @@ async def set_user_status(
     target = await db.get(User, user_id)
     if not target:
         raise NotFoundError("User not found")
+    if target.role == "admin":
+        raise ForbiddenError("Administrator accounts cannot be modified here")
     if status not in {"active", "suspended", "restricted"}:
         raise ForbiddenError("Invalid status")
     target.account_status = status
