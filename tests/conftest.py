@@ -39,3 +39,21 @@ def _reset_cached_settings():
 
     get_settings.cache_clear()
     clear_storage_provider_cache()
+    from app.services.platform_settings import defaults, invalidate_cache
+    import json
+    import sqlite3
+
+    invalidate_cache()
+    path = os.environ["DATABASE_URL"].split("///", 1)[1]
+    if os.path.exists(path):
+        conn = sqlite3.connect(path, timeout=10)
+        try:
+            tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "platform_settings" in tables:
+                conn.execute(
+                    "UPDATE platform_settings SET values_json=?, updated_at=NULL, updated_by_id=NULL WHERE id='default'",
+                    (json.dumps(defaults()),),
+                )
+                conn.commit()
+        finally:
+            conn.close()

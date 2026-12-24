@@ -218,6 +218,15 @@ async def create_quote(
     if inspection.status not in {"requested", "payment_pending"} or inspection.paid_at:
         raise ConflictError("Inspection is not open for a new quote")
 
+    from app.services.platform_settings import setting
+
+    min_price = int(setting("inspections.min_price", 1000) or 0)
+    max_price = int(setting("inspections.max_price", 0) or 0)
+    if inspection_fee < min_price:
+        raise ValidationAppError(f"inspection_fee must be at least {min_price}")
+    if max_price and inspection_fee > max_price:
+        raise ValidationAppError(f"inspection_fee must be at most {max_price}")
+
     fees = calculate_inspection_fees(
         inspection_fee=inspection_fee,
         transport_fee=transport_fee,
@@ -480,6 +489,10 @@ def inspection_full_refund_if_cancelled(inspection: Inspection) -> bool:
         return False
     if inspection.property_authorization_status == "approved":
         return False
+    from app.services.platform_settings import setting
+
+    if not setting("inspections.cancellation_full_refund_before_authorization", True):
+        return False
     return (
         inspection.status in PRE_AUTHORIZATION_PAID_STATUSES
         or inspection.property_authorization_status in PRE_AUTHORIZATION_ACCESS
@@ -550,7 +563,9 @@ async def cancel_inspection(
 
     payment = await captured_inspection_payment(db, inspection.id) if inspection.paid_at else None
     refund = None
-    if refund_due and payment:
+    from app.services.platform_settings import setting
+
+    if refund_due and payment and setting("refunds.auto_refund_on_preauth_cancel", True):
         refund = await record_full_refund(
             db,
             inspection=inspection,
@@ -642,6 +657,10 @@ async def inspection_actor_role(db: AsyncSession, inspection: Inspection, user: 
 
 
 def inspection_can_suggest_time(inspection: Inspection, actor_role: str | None) -> bool:
+    from app.services.platform_settings import setting
+
+    if not setting("inspections.reschedule_allowed", True):
+        return False
     if not actor_role or not inspection.paid_at:
         return False
     if inspection.status not in SUGGESTABLE_STATUSES:

@@ -61,6 +61,9 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
     factory = get_session_factory()
     async with factory() as session:
         try:
+            from app.services.platform_settings import ensure_loaded
+
+            await ensure_loaded(session)
             yield session
             await session.commit()
             from app.services.realtime import flush_session_events

@@ -19,6 +19,8 @@ from app.api.v1.endpoints import (
     safety,
     uploads,
     webhooks,
+    disputes,
+    platform,
 )
 
 api_router = APIRouter()
@@ -43,3 +45,5 @@ api_router.include_router(webhooks.router)
 api_router.include_router(safety.router)
 
 api_router.include_router(payouts.router)
+api_router.include_router(disputes.router)
+api_router.include_router(platform.router)

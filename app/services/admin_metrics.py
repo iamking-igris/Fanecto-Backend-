@@ -369,7 +369,10 @@ async def overview(db: AsyncSession, *, user: User, range_key: str) -> dict:
         select(func.count()).where(Refund.status.in_(["initiated", "processing", "needs-attention"])),
     )
     payouts_awaiting = await _payouts_awaiting(db)
+    from app.services.dispute_service import open_dispute_count
+
     reports_open = await _count(db, select(func.count()).where(RentalIncident.state == "pending"))
+    disputes_open = await open_dispute_count(db)
     appeals_open = await _count(
         db,
         select(func.count()).where(
@@ -443,6 +446,7 @@ async def overview(db: AsyncSession, *, user: User, range_key: str) -> dict:
             {"key": "support_open", "label": "Open support tickets", "count": support_open, "href": "/admin/support", "severity": "info"},
             {"key": "refunds_pending", "label": "Refunds pending", "count": refunds_pending, "href": "/admin/refunds", "severity": "warning"},
             {"key": "payouts_awaiting", "label": "Payouts awaiting approval", "count": payouts_awaiting, "href": "/admin/payouts", "severity": "info"},
+            {"key": "disputes_open", "label": "Open disputes & reports", "count": disputes_open, "href": "/admin/disputes", "severity": "danger"},
             {"key": "reports_open", "label": "Open reports", "count": reports_open, "href": "/admin/reports", "severity": "danger"},
             {"key": "appeals_open", "label": "Suspension appeals", "count": appeals_open, "href": "/admin/suspensions", "severity": "warning"},
         ],

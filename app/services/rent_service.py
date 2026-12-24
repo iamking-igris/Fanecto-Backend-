@@ -120,8 +120,11 @@ def rental_term(start: date, months: int | None, end: date | None) -> tuple[date
     if (months is None) == (end is None):
         raise ValidationAppError("Choose a duration in months or an exact end date")
     if months is not None:
-        if not 1 <= months <= MAX_RENT_MONTHS:
-            raise ValidationAppError("Rent duration must be between 1 and 120 months")
+        from app.services.platform_settings import setting
+
+        max_months = int(setting("rent.max_rent_months", MAX_RENT_MONTHS) or MAX_RENT_MONTHS)
+        if not 1 <= months <= max_months:
+            raise ValidationAppError(f"Rent duration must be between 1 and {max_months} months")
         try:
             return start + relativedelta(months=months), months
         except (ValueError, OverflowError):
@@ -130,7 +133,10 @@ def rental_term(start: date, months: int | None, end: date | None) -> tuple[date
     if end <= start:
         raise ValidationAppError("Tenancy end date must be after the start date")
     try:
-        limit = start + relativedelta(months=MAX_RENT_MONTHS)
+        from app.services.platform_settings import setting
+
+        max_months = int(setting("rent.max_rent_months", MAX_RENT_MONTHS) or MAX_RENT_MONTHS)
+        limit = start + relativedelta(months=max_months)
     except (ValueError, OverflowError):
         limit = date.max
     if end > limit:

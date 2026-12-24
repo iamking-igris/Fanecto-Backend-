@@ -33,6 +33,11 @@ PUBLIC_REGISTER_ROLES = {
 
 
 async def register_user(db: AsyncSession, data: RegisterRequest) -> TokenResponse:
+    from app.services.platform_settings import ensure_loaded, setting
+
+    await ensure_loaded(db)
+    if not setting("platform.signups_enabled", True):
+        raise ForbiddenError("New signups are currently disabled")
     role = data.role.strip().lower()
     if role not in PUBLIC_REGISTER_ROLES:
         raise ValidationAppError("Invalid role for registration")

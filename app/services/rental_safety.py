@@ -113,6 +113,9 @@ async def screen(db, user, thread, body, attachments=None, source="text"):
                     decided=stamp if confirmed else None)
         db.add(case)
         await db.flush()
+        from app.services.dispute_service import sync_legacy_reports
+
+        await sync_legacy_reports(db)
         info = standing(await history(db, user.id))
         note = summary(info) if confirmed else "Pending review. No flag added."
         db.add(Notification(user_id=user.id, title="Rental message blocked", body=reason + ". " + note,

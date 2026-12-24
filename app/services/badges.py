@@ -137,9 +137,14 @@ async def pending_inspection_count(db: AsyncSession, user: User) -> int:
 
 
 async def badge_summary(db: AsyncSession, user: User) -> dict[str, int]:
-    return {
+    payload = {
         "unread_messages": await unread_message_count(db, user.id),
         "unread_notifications": await unread_notification_count(db, user.id),
         "pending_agreements": await pending_agreement_count(db, user),
         "pending_inspections": await pending_inspection_count(db, user),
     }
+    if user.role == "admin":
+        from app.services.dispute_service import open_dispute_count
+
+        payload["disputes_open"] = await open_dispute_count(db)
+    return payload

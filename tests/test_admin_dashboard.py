@@ -92,6 +92,7 @@ def test_overview_analytics_revenue_shapes_and_math(client):
         "support_open",
         "refunds_pending",
         "payouts_awaiting",
+        "disputes_open",
         "reports_open",
         "appeals_open",
     ]
@@ -462,7 +463,11 @@ def test_alembic_upgrade_head_on_sqlite(tmp_path):
         payment_cols = {row[1]: row for row in conn.execute("PRAGMA table_info(payments)")}
         assert payment_cols["payer_id"][3] == 0  # nullable
         version = conn.execute("SELECT version_num FROM alembic_version").fetchone()[0]
-        assert version == "e7c4a91b02d6"
+        assert version == "f4b8c21e90a7"
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        assert "platform_settings" in tables
+        assert "disputes" in tables
+        assert "dispute_events" in tables
     finally:
         conn.close()
 
