@@ -236,7 +236,9 @@ async def connect(
 ):
     connection = await roommate_service.request_connection(db, user, listing_id)
     result = ConnectionOut.model_validate(connection)
-    result.fee = get_settings().roommate_connection_fee_ngn
+    from app.services.platform_settings import roommate_connection_fee_ngn
+
+    result.fee = roommate_connection_fee_ngn()
     return result
 
 
@@ -298,7 +300,9 @@ async def my_connections(
         row = ConnectionOut.model_validate(connection)
         row.listing_title = title
         row.seeker_name = seeker_name
-        row.fee = get_settings().roommate_connection_fee_ngn
+        from app.services.platform_settings import roommate_connection_fee_ngn
+
+        row.fee = roommate_connection_fee_ngn()
         if payment:
             row.fee = payment.amount
             row.payment_provider = payment.provider

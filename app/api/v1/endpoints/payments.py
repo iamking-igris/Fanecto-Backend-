@@ -18,6 +18,7 @@ from app.services import hosted_collection
 from app.models.platform import RentPaymentRequest as Rent
 from app.models.user import User
 from app.services import rent_service as rentals
+from app.services.platform_settings import roommate_connection_fee_ngn
 
 router = APIRouter(prefix="/payments", tags=["payments"])
 
@@ -143,7 +144,7 @@ async def verify_rent(reference: str, db: AsyncSession = Depends(get_db),
 @router.get("/config")
 async def payment_config(user: User = Depends(get_current_user)):
     return {"mode": rental_checkout.mode(),
-            "roommate_connection_fee": get_settings().roommate_connection_fee_ngn,
+            "roommate_connection_fee": roommate_connection_fee_ngn(),
             "include_test_history": rental_checkout.include_test_history()}
 
 

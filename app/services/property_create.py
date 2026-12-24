@@ -211,7 +211,10 @@ async def recent_duplicate(
 ) -> Property | None:
     """Return a just-created identical listing by this creator, if one exists."""
     current = now or datetime.now(timezone.utc)
-    cutoff = current - RAPID_DUPLICATE_WINDOW
+    from app.services.platform_settings import setting
+
+    window = timedelta(seconds=int(setting("listings.rapid_duplicate_window_seconds", 20) or 0))
+    cutoff = current - window
     rows = await db.scalars(
         select(Property)
         .where(

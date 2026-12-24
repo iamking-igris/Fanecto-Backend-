@@ -117,7 +117,9 @@ async def roommate_checkout(db, user, connection_id):
         if not p or p.payer_id != user.id or p.kind != "roommate" or p.roommate_connection_id != connection.id:
             raise ConflictError("Invalid payment association")
     else:
-        fee = get_settings().roommate_connection_fee_ngn
+        from app.services.platform_settings import roommate_connection_fee_ngn
+
+        fee = roommate_connection_fee_ngn()
         p = new_payment(user, "roommate", fee, "roommate-" + connection.id,
                         roommate_connection_id=connection.id, fanecto_fee=fee, inspector_share=0)
         connection.payment_id = p.id

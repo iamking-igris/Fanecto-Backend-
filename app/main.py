@@ -63,6 +63,42 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
     )
     application.add_exception_handler(FanectoError, fanecto_error_handler)
+
+    @application.middleware("http")
+    async def maintenance_guard(request, call_next):
+        from app.core.security import decode_access_token
+        from app.database.session import get_session_factory
+        from app.services.platform_settings import ensure_loaded, maintenance_blocks
+
+        factory = get_session_factory()
+        async with factory() as session:
+            try:
+                await ensure_loaded(session)
+                await session.commit()
+            except Exception:
+                await session.rollback()
+        role = None
+        authorization = request.headers.get("authorization") or ""
+        if authorization.lower().startswith("bearer "):
+            try:
+                payload = decode_access_token(authorization.split(" ", 1)[1].strip())
+                user_id = payload.get("sub")
+                if user_id:
+                    from sqlalchemy import select
+                    from app.models.user import User
+
+                    async with factory() as session:
+                        role = await session.scalar(select(User.role).where(User.id == user_id))
+            except Exception:
+                role = None
+        blocked = maintenance_blocks(request.method, request.url.path, role)
+        if blocked:
+            return JSONResponse(
+                status_code=503,
+                content={"error": {"code": "maintenance", "message": blocked, "details": {}}},
+            )
+        return await call_next(request)
+
     application.include_router(api_router, prefix=settings.api_prefix)
 
     @application.websocket("/ws")

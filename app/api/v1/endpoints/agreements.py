@@ -16,6 +16,7 @@ from app.models.platform import AgentAgreement, Notification
 from app.models.property import Property
 from app.models.user import User
 from app.services.agent_listing_policy import can_publish_agent
+from app.services.platform_settings import default_commission, validate_commission
 from app.services.property_management import (
     DEFAULT_COMMISSION,
     DEFAULT_RESPONSIBILITIES,
@@ -349,7 +350,7 @@ async def proposal_defaults(user: User = Depends(get_current_user)):
     if user.role not in ("landlord", "agent", "admin"):
         raise ForbiddenError("Not a property provider")
     return {
-        "commission": DEFAULT_COMMISSION,
+        "commission": default_commission(),
         "responsibilities": DEFAULT_RESPONSIBILITIES,
     }
 
@@ -464,7 +465,7 @@ async def proposal_options(
         ),
         "conversation_id": conversation_id,
         "defaults": {
-            "commission": DEFAULT_COMMISSION,
+            "commission": default_commission(),
             "responsibilities": DEFAULT_RESPONSIBILITIES,
         },
         "property": None
@@ -553,6 +554,7 @@ async def propose(
         )
         if members != {landlord.id, agent.id}:
             raise ForbiddenError("Conversation does not match this landlord and agent")
+    validate_commission(body.commission)
     if prop.agent_user_id or await db.scalar(
         select(AgentAgreement.id).where(
             AgentAgreement.property_id == prop.id, AgentAgreement.status == "pending"
@@ -628,6 +630,7 @@ async def decide(
     elif body.action == "counter":
         if not body.terms:
             raise ConflictError("Provide revised terms")
+        validate_commission(body.terms.commission)
         a.commission_value = body.terms.commission
         a.note = body.terms.responsibilities.strip()
         a.proposer_id = user.id

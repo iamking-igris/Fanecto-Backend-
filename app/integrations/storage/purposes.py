@@ -110,9 +110,18 @@ def normalize_content_type(value: str | None) -> str:
 
 def policy_for(purpose: str) -> UploadPolicy:
     try:
-        return POLICIES[purpose]
+        policy = POLICIES[purpose]
     except KeyError as exc:
         raise KeyError(purpose) from exc
+    try:
+        from app.services.platform_settings import setting
+
+        megabytes = setting(f"uploads.{purpose}_max_mb", None)
+        if megabytes:
+            return UploadPolicy(policy.purpose, policy.public, int(megabytes) * _MB, policy.content_types)
+    except Exception:
+        return policy
+    return policy
 
 
 def extension_for(content_type: str) -> str:
@@ -162,8 +171,9 @@ def parse_object_key(key: str) -> ParsedObjectKey:
     purpose, owner_id, filename = parts
     if not _KEY_RE.match(owner_id) or not _is_uuid(owner_id):
         raise InvalidObjectKey("Invalid object key")
-    policy = POLICIES.get(purpose)
-    if policy is None:
+    try:
+        policy = policy_for(purpose)
+    except KeyError:
         raise InvalidObjectKey("Invalid upload purpose")
     stem, dot, ext = filename.partition(".")
     if not _is_uuid(stem):

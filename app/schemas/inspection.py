@@ -18,7 +18,7 @@ class InspectionRequestCreate(BaseModel):
 class InspectionQuoteCreate(BaseModel):
     inspection_id: str
     scheduled_at: datetime
-    inspection_fee: int = Field(ge=1000)
+    inspection_fee: int = Field(ge=0)
     transport_fee: int = Field(default=0, ge=0)
     other_fee: int = Field(default=0, ge=0)
     other_label: str | None = None

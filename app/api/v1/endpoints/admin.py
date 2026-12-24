@@ -8,7 +8,9 @@ from app.api.deps import require_roles
 from app.database.session import get_db
 from app.models.user import User
 from app.schemas.auth import AdminUserPublic
-from app.services import admin_display, admin_service
+from app.services import admin_display, admin_search, admin_service
+from app.services import admin_metrics, admin_moderation, admin_support
+from app.services import dispute_service, platform_settings
 
 router = APIRouter(prefix="/admin", tags=["admin"])
 
@@ -323,8 +325,10 @@ async def configuration(admin: User = Depends(require_roles("admin"))):
     cfg = get_settings()
     return {"email_provider": cfg.email_provider or "not configured", "payment_provider": cfg.payment_provider or "not configured",
             "rent_checkout": cfg.rent_checkout, "payout_test_enabled": cfg.payout_test_enabled,
-            "payout_live_enabled": cfg.payout_live_enabled, "rental_fee_rate": cfg.rental_fee_rate,
-            "inspection_platform_rate": cfg.inspection_platform_rate, "roommate_connection_fee_ngn": cfg.roommate_connection_fee_ngn,
+            "payout_live_enabled": cfg.payout_live_enabled,
+            "rental_fee_rate": platform_settings.platform_fee_pct() / 100.0,
+            "inspection_platform_rate": platform_settings.inspector_fee_pct() / 100.0,
+            "roommate_connection_fee_ngn": platform_settings.roommate_connection_fee_ngn(),
             "transport_split_policy": cfg.transport_split_policy}
 
 
@@ -563,4 +567,167 @@ async def reply_support(
 ):
     return await admin_support.reply_to_ticket(
         db, admin=admin, ticket_id=ticket_id, body=body.body, status=body.status
+    )
+
+
+class SettingsPatchBody(BaseModel):
+    reason: str
+    fees: dict | None = None
+    inspections: dict | None = None
+    refunds: dict | None = None
+    listings: dict | None = None
+    uploads: dict | None = None
+    rent: dict | None = None
+    platform: dict | None = None
+    moderation: dict | None = None
+
+    model_config = {"extra": "allow"}
+
+
+class DisputeAssignBody(BaseModel):
+    admin_id: str | None = None
+
+
+class DisputeStatusBody(BaseModel):
+    status: str
+    priority: str | None = None
+    note: str | None = None
+
+
+class DisputeNoteBody(BaseModel):
+    body: str
+
+
+class DisputeMessageBody(BaseModel):
+    body: str
+    to: str = "both"
+
+
+class DisputeResolveBody(BaseModel):
+    outcome: str
+    summary: str
+    actions: dict | None = None
+
+
+@router.get("/search")
+async def admin_search_route(
+    q: str = Query(default=""),
+    limit: int = Query(default=5, ge=1, le=20),
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(require_roles("admin")),
+):
+    return await admin_search.search(db, q=q, limit=limit)
+
+
+@router.get("/settings")
+async def get_settings_route(
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(require_roles("admin")),
+):
+    return await platform_settings.settings_payload(db)
+
+
+@router.patch("/settings")
+async def patch_settings_route(
+    body: dict,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(require_roles("admin")),
+):
+    if not isinstance(body, dict):
+        from app.core.exceptions import ValidationAppError
+
+        raise ValidationAppError("Settings patch must be an object")
+    return await platform_settings.patch_settings(db, admin=admin, patch=body)
+
+
+@router.get("/settings/history")
+async def settings_history_route(
+    limit: int = Query(default=20, ge=1, le=100),
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(require_roles("admin")),
+):
+    return await platform_settings.settings_history(db, limit=limit)
+
+
+@router.get("/disputes")
+async def list_disputes(
+    status: str = Query(default=""),
+    type: str = Query(default=""),
+    category: str = Query(default=""),
+    priority: str = Query(default=""),
+    q: str = Query(default=""),
+    page: int = Query(default=0, ge=0),
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(require_roles("admin")),
+):
+    return await dispute_service.admin_list(
+        db, admin=admin, status=status, type=type, category=category, priority=priority, q=q, page=page
+    )
+
+
+@router.get("/disputes/{dispute_id}")
+async def get_dispute(
+    dispute_id: str,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(require_roles("admin")),
+):
+    return await dispute_service.admin_detail(db, admin=admin, dispute_id=dispute_id)
+
+
+@router.post("/disputes/{dispute_id}/assign")
+async def assign_dispute(
+    dispute_id: str,
+    body: DisputeAssignBody,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(require_roles("admin")),
+):
+    return await dispute_service.assign(db, admin=admin, dispute_id=dispute_id, admin_id=body.admin_id)
+
+
+@router.post("/disputes/{dispute_id}/status")
+async def status_dispute(
+    dispute_id: str,
+    body: DisputeStatusBody,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(require_roles("admin")),
+):
+    return await dispute_service.set_status(
+        db, admin=admin, dispute_id=dispute_id, status=body.status, priority=body.priority, note=body.note
+    )
+
+
+@router.post("/disputes/{dispute_id}/note")
+async def note_dispute(
+    dispute_id: str,
+    body: DisputeNoteBody,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(require_roles("admin")),
+):
+    return await dispute_service.add_note(db, admin=admin, dispute_id=dispute_id, body=body.body)
+
+
+@router.post("/disputes/{dispute_id}/message")
+async def message_dispute(
+    dispute_id: str,
+    body: DisputeMessageBody,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(require_roles("admin")),
+):
+    return await dispute_service.admin_message(
+        db, admin=admin, dispute_id=dispute_id, body=body.body, to=body.to
+    )
+
+
+@router.post("/disputes/{dispute_id}/resolve")
+async def resolve_dispute(
+    dispute_id: str,
+    body: DisputeResolveBody,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(require_roles("admin")),
+):
+    return await dispute_service.resolve(
+        db,
+        admin=admin,
+        dispute_id=dispute_id,
+        body={"outcome": body.outcome, "summary": body.summary, "actions": body.actions or {}},
     )

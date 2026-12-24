@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from app.core.config import get_settings
+from app.services.platform_settings import inspector_fee_pct, platform_fee_pct
 
 TransportSplitPolicy = Literal["include_in_split", "pass_through_inspector"]
 
@@ -45,7 +46,7 @@ def calculate_inspection_fees(
         split_basis = total
     else:
         split_basis = inspection_fee + other_fee
-    fanecto = int_naira(split_basis * settings.inspection_platform_rate)
+    fanecto = int_naira(split_basis * (inspector_fee_pct() / 100.0))
     # Student pays the quoted items only. Fanecto's 20% is deducted from the
     # inspector payout so inspector_share + fanecto_share == total_payable.
     inspector = total - fanecto
@@ -63,5 +64,13 @@ def calculate_inspection_fees(
 
 
 def rental_platform_fee(gross_rent: int) -> int:
-    # 5% rounded half-up to whole NGN, matching the request preview.
-    return max(0, (gross_rent + 10) // 20)
+    # Half-up to whole NGN. Default 5% keeps the historical (gross + 10) // 20 path.
+    pct = platform_fee_pct()
+    if abs(pct - 5.0) < 1e-9:
+        return max(0, (gross_rent + 10) // 20)
+    from decimal import Decimal, ROUND_HALF_UP
+
+    fee = (Decimal(gross_rent) * Decimal(str(pct)) / Decimal(100)).quantize(
+        Decimal("1"), rounding=ROUND_HALF_UP
+    )
+    return max(0, int(fee))

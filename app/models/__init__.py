@@ -17,6 +17,8 @@ from app.models.platform import (
     AgentAgreement,
     RentPaymentRequest,
 )
+from app.models.ops import Dispute, DisputeEvent, PlatformSetting, PlatformSettingChange
+from app.models.messaging import RentalIncident
 
 __all__ = [
     "User",
@@ -45,4 +47,9 @@ __all__ = [
     "AuditLog",
     "AgentAgreement",
     "RentPaymentRequest",
+    "Dispute",
+    "DisputeEvent",
+    "PlatformSetting",
+    "PlatformSettingChange",
+    "RentalIncident",
 ]
