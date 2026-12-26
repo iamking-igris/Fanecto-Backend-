@@ -293,7 +293,8 @@ def test_support_reply_creates_conversation_and_user_can_respond(client):
 
     messages = client.get(f"/api/v1/messages/conversations/{conversation_id}", headers=_auth(user_token))
     assert messages.status_code == 200
-    assert any(item["body"] == "We are checking this now." for item in messages.json())
+    tagged = next(item for item in messages.json() if item["body"] == "We are checking this now.")
+    assert tagged["case_reference"] == {"id": ticket_id, "source": "support", "type": "support", "subject": "Refund question", "status": "reviewing"}
     sent = client.post(
         f"/api/v1/messages/conversations/{conversation_id}",
         headers=_auth(user_token),
@@ -463,7 +464,10 @@ def test_alembic_upgrade_head_on_sqlite(tmp_path):
         payment_cols = {row[1]: row for row in conn.execute("PRAGMA table_info(payments)")}
         assert payment_cols["payer_id"][3] == 0  # nullable
         version = conn.execute("SELECT version_num FROM alembic_version").fetchone()[0]
-        assert version == "f4b8c21e90a7"
+        assert version == "a9c2e1f8b604"
+        message_cols = {row[1]: row for row in conn.execute("PRAGMA table_info(messages)")}
+        assert message_cols["case_id"][3] == 0
+        assert message_cols["case_source"][3] == 0
         tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         assert "platform_settings" in tables
         assert "disputes" in tables

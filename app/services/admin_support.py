@@ -190,6 +190,7 @@ async def send_admin_message(
     user_id: str,
     body: str,
     support_ticket_id: str | None = None,
+    dispute_id: str | None = None,
 ) -> dict:
     if admin.role != "admin":
         raise ForbiddenError("Admin only")
@@ -209,10 +210,13 @@ async def send_admin_message(
     conv = await ensure_support_conversation(db, user_id=user_id, acting_admin=admin)
     if ticket is not None:
         ticket.conversation_id = conv.id
-    msg = await send_message(db, user=admin, conversation_id=conv.id, body=text)
+    msg = await send_message(db, user=admin, conversation_id=conv.id, body=text,
+                             case_source="dispute" if dispute_id else "support" if ticket else None,
+                             case_id=dispute_id or (ticket.id if ticket else None))
     db.add(AuditLog(actor_id=admin.id, action="user.message", target=user_id, reason=text[:200]))
     await db.flush()
-    return {"conversation_id": conv.id, "message": serialize_message(msg)}
+    from app.services.chat_cases import case_cards
+    return {"conversation_id": conv.id, "message": {**serialize_message(msg), "case_reference": (await case_cards(db, admin, [msg])).get(msg.id)}}
 
 
 async def reply_to_ticket(
@@ -239,13 +243,15 @@ async def reply_to_ticket(
     ticket.conversation_id = conv.id
     if status:
         ticket.status = status
-    msg = await send_message(db, user=admin, conversation_id=conv.id, body=text)
+    msg = await send_message(db, user=admin, conversation_id=conv.id, body=text,
+                             case_source="support", case_id=ticket.id)
     db.add(AuditLog(actor_id=admin.id, action="support.reply", target=ticket.id, reason=text[:200]))
     await db.flush()
     owner = await db.get(User, ticket.user_id)
+    from app.services.chat_cases import case_cards
     return {
         "conversation_id": conv.id,
-        "message": serialize_message(msg),
+        "message": {**serialize_message(msg), "case_reference": (await case_cards(db, admin, [msg])).get(msg.id)},
         "ticket": serialize_ticket(ticket, owner),
     }
 

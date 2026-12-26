@@ -28,6 +28,8 @@ class MessageCreate(BaseModel):
     body: str = Field(default="", max_length=5000)
     attachments: list[AttachmentInput] = Field(default_factory=list, max_length=5)
     reply_to_id: str | None = Field(default=None, max_length=36)
+    case_source: str | None = Field(default=None, max_length=16)
+    case_id: str | None = Field(default=None, max_length=36)
 
 
 class LikeInput(BaseModel):
@@ -123,6 +125,7 @@ class MessageOut(BaseModel):
     created_at: object
     attachments: list[dict] = Field(default_factory=list)
     quote_id: str | None = None
+    case_reference: dict | None = None
     like_count: int = 0
     liked_by_me: bool = False
     reply_to: MessagePreview | None = None
@@ -222,6 +225,16 @@ async def conversation_messages(
     return [_message_out(msg, metadata.get(msg.id)) for msg in messages]
 
 
+@router.get("/conversations/{conversation_id}/cases")
+async def conversation_cases(
+    conversation_id: str,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    from app.services.chat_cases import available_cases
+    return await available_cases(db, user, conversation_id)
+
+
 @router.post("/conversations/{conversation_id}", response_model=MessageOut)
 async def post_message(
     conversation_id: str,
@@ -234,6 +247,7 @@ async def post_message(
     if not body.attachments:
         msg = await messaging_service.send_message(
             db, user=user, conversation_id=conversation_id, body=body.body, reply_to_id=body.reply_to_id,
+            case_source=body.case_source, case_id=body.case_id,
         )
         metadata = await messaging_service.message_metadata(db, user=user, messages=[msg])
         return _message_out(msg, metadata.get(msg.id))
@@ -255,6 +269,7 @@ async def post_message(
         db, user=user, conversation_id=conversation_id,
         body=json.dumps({"body": body.body.strip(), "attachments": attachments}),
         kind="attachment", reply_to_id=body.reply_to_id,
+        case_source=body.case_source, case_id=body.case_id,
     )
     metadata = await messaging_service.message_metadata(db, user=user, messages=[msg])
     return _message_out(msg, metadata.get(msg.id))

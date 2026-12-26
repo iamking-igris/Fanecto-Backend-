@@ -638,7 +638,7 @@ async def admin_message(
     if not recipients:
         raise ValidationAppError("No recipient available")
     for uid in recipients:
-        await send_admin_message(db, admin=admin, user_id=uid, body=text)
+        await send_admin_message(db, admin=admin, user_id=uid, body=text, dispute_id=dispute.id)
         await _notify(db, uid, title="Fanecto Support replied", body=text[:180], dispute_id=dispute.id)
     await _event(db, dispute, kind="message", author_id=admin.id, body=text, visibility="parties")
     db.add(AuditLog(actor_id=admin.id, action="dispute.message", target=dispute.id, reason=text[:200]))
@@ -671,7 +671,7 @@ async def resolve(db: AsyncSession, *, admin: User, dispute_id: str, body: dict)
     for uid in _party_ids(dispute):
         await _notify(db, uid, title="Dispute resolved", body=summary, dispute_id=dispute.id)
         try:
-            await send_admin_message(db, admin=admin, user_id=uid, body=summary)
+            await send_admin_message(db, admin=admin, user_id=uid, body=summary, dispute_id=dispute.id)
         except Exception:
             pass
     return await admin_detail(db, admin=admin, dispute_id=dispute.id)
