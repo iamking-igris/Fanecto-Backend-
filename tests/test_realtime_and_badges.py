@@ -186,7 +186,7 @@ def test_badge_summary_for_each_role(client):
     assert requested.status_code == 200, requested.text
     inspection_id = requested.json()["id"]
     assert client.get("/api/v1/badges", headers=inspector_headers).json()["pending_inspections"] >= 1
-    assert client.get("/api/v1/badges", headers=student_headers).json()["pending_inspections"] >= 1
+    assert client.get("/api/v1/badges", headers=student_headers).json()["pending_inspections"] == 0
     assert client.get("/api/v1/badges", headers=inspector_headers).json()["unread_notifications"] >= 1
 
     scheduled = "2030-01-15T10:00:00+00:00"
@@ -196,6 +196,8 @@ def test_badge_summary_for_each_role(client):
         json={"inspection_id": inspection_id, "scheduled_at": scheduled, "inspection_fee": 20000},
     )
     assert quote.status_code == 200, quote.text
+    assert client.get("/api/v1/badges", headers=student_headers).json()["pending_inspections"] == 1
+    assert client.get("/api/v1/badges", headers=inspector_headers).json()["pending_inspections"] == 0
     assert client.post(
         f"/api/v1/inspections/quotes/{quote.json()['id']}/respond",
         headers=student_headers,
@@ -208,6 +210,8 @@ def test_badge_summary_for_each_role(client):
     assert paid.status_code == 200, paid.text
     landlord_after_pay = client.get("/api/v1/badges", headers=landlord_headers).json()
     assert landlord_after_pay["pending_inspections"] >= 1
+    assert client.get("/api/v1/badges", headers=student_headers).json()["pending_inspections"] == 0
+    assert client.get("/api/v1/badges", headers=inspector_headers).json()["pending_inspections"] == 0
     assert landlord_after_pay["unread_notifications"] >= 1
 
     proposed = client.post(
@@ -236,3 +240,38 @@ def test_badge_summary_for_each_role(client):
     assert client.get("/api/v1/badges", headers=landlord_headers).json()["pending_agreements"] == 1
     assert client.get("/api/v1/badges", headers=agent_headers).json()["pending_agreements"] == 0
     assert student_id and landlord_id
+
+def test_admin_badge_clears_for_all_admins_on_dispute_resolution(client):
+    from test_admin_search_settings_disputes import _admin
+
+    admin_token, _ = _admin(client)
+    other_admin_token, _ = _admin(client)
+    student_token, _ = _register(client, "student")
+    landlord_token, landlord = _register(client, "landlord")
+    inspector_token, inspector = _register(client, "inspector")
+    property_id = _published_property(client, landlord_token)
+    requested = client.post("/api/v1/inspections/requests", headers=_auth(student_token),
+                            json={"property_id": property_id, "inspector_id": inspector["id"]})
+    assert requested.status_code == 200, requested.text
+    baseline = client.get("/api/v1/badges", headers=_auth(admin_token)).json()
+    assert baseline["pending_inspections"] == baseline["pending_agreements"] == 0
+
+    with _connect(client, admin_token) as first, _connect(client, other_admin_token) as second:
+        for ws in (first, second):
+            assert _receive(ws)["type"] == "connected"
+        created = client.post("/api/v1/disputes", headers=_auth(student_token), json={
+            "type": "report", "category": "property", "subject": "Listing issue",
+            "description": "The listing needs review.", "against_user_id": landlord["id"],
+            "property_id": property_id,
+        })
+        assert created.status_code == 200, created.text
+        for ws in (first, second):
+            event, _ = _recv_until(ws, "badges.updated")
+            assert event["payload"]["disputes_open"] == baseline["disputes_open"] + 1
+        resolved = client.post(f"/api/v1/admin/disputes/{created.json()['id']}/status",
+                               headers=_auth(admin_token), json={"status": "resolved"})
+        assert resolved.status_code == 200, resolved.text
+        for ws in (first, second):
+            event, _ = _recv_until(ws, "badges.updated")
+            assert event["payload"]["disputes_open"] == baseline["disputes_open"]
+        assert client.get("/api/v1/badges", headers=_auth(admin_token)).json()["disputes_open"] == baseline["disputes_open"]
