@@ -477,3 +477,52 @@ def test_legacy_rental_reports_appear_in_disputes(client):
     disputes = next(row for row in overview["needs_attention"] if row["key"] == "disputes_open")
     assert disputes["count"] >= 1
     assert landlord_token
+
+
+def test_imported_report_status_persists_after_refresh(client):
+    admin_token, _ = _admin(client)
+    landlord_token, landlord = _register(client, "landlord")
+    incident_id = str(uuid.uuid4())
+    _db_exec(
+        """INSERT INTO rental_incidents (id, user_id, thread, fingerprint, source, reason, evidence, state, created)
+           VALUES (?, ?, ?, ?, 'text', 'Possible contact number', 'Example evidence', 'pending', ?)""",
+        (incident_id, landlord["id"], str(uuid.uuid4()), uuid.uuid4().hex, datetime.now(timezone.utc).isoformat()),
+    )
+    base = f"{ROOT}/disputes/{incident_id}"
+    headers = _auth(admin_token)
+    assert client.get(base, headers=headers).json()["status"] == "open"
+    for status in ("investigating", "awaiting_response", "resolved"):
+        response = client.post(base + "/status", headers=headers, json={"status": status})
+        assert response.status_code == 200, response.text
+        assert response.json()["status"] == status
+        assert client.get(base, headers=headers).json()["status"] == status
+    listed = client.get(ROOT + "/disputes", headers=headers, params={"status": "resolved", "q": incident_id})
+    assert any(row["id"] == incident_id for row in listed.json()["items"])
+    assert client.get(f"/api/v1/disputes/{incident_id}", headers=_auth(landlord_token)).json()["status"] == "resolved"
+    # Closing an admin case is not a rental-safety strike or an account ban.
+    with _db() as conn:
+        assert conn.execute("SELECT state FROM rental_incidents WHERE id=?", (incident_id,)).fetchone()[0] == "pending"
+
+
+def test_imported_report_tracks_explicit_rental_safety_decision(client):
+    admin_token, _ = _admin(client)
+    _, landlord = _register(client, "landlord")
+    incident_id = str(uuid.uuid4())
+    _db_exec(
+        """INSERT INTO rental_incidents (id, user_id, thread, fingerprint, source, reason, evidence, state, created)
+           VALUES (?, ?, ?, ?, 'text', 'Possible contact number', 'Example evidence', 'pending', ?)""",
+        (incident_id, landlord["id"], str(uuid.uuid4()), uuid.uuid4().hex, datetime.now(timezone.utc).isoformat()),
+    )
+    base = f"{ROOT}/disputes/{incident_id}"
+    headers = _auth(admin_token)
+    assert client.get(base, headers=headers).json()["status"] == "open"
+    changed = client.post(
+        f"{ROOT}/rental-safety/{landlord['id']}", headers=headers,
+        json={"case_id": incident_id, "action": "dismiss", "reason": "False positive"},
+    )
+    assert changed.status_code == 200, changed.text
+    detail = client.get(base, headers=headers).json()
+    assert detail["status"] == "dismissed"
+    assert detail["resolution"]["summary"] == "False positive"
+    assert any("Rental safety decision: dismiss" in item["body"] for item in detail["timeline"])
+    assert client.get(base, headers=headers).json()["status"] == "dismissed"
