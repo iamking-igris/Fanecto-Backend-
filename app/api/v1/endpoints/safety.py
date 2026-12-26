@@ -104,6 +104,11 @@ async def decide(uid: str, body: Decision, db: AsyncSession = Depends(get_db),
         else:
             raise ValidationAppError("Decision not available for this case.")
         row.resolution = body.reason
+        # Only an actual moderation decision updates the imported report.
+        # Ordinary case reads and status edits must not alter rental flags.
+        from app.services.dispute_service import mirror_legacy_decision
+
+        await mirror_legacy_decision(db, incident=row, admin=admin, action=action)
     db.add(AuditLog(actor_id=admin.id, action="rental."+action, target=uid, reason=row.id+": "+body.reason))
     await db.flush()
     rows = await history(db, uid)

@@ -86,14 +86,9 @@ async def sync_legacy_reports(db: AsyncSession) -> None:
     }
     for incident in incidents:
         if incident.id in existing:
-            dispute = await db.scalar(
-                select(Dispute).where(
-                    Dispute.legacy_source == "rental_incident",
-                    Dispute.legacy_id == incident.id,
-                )
-            )
-            if dispute:
-                dispute.status = _incident_status(incident.state)
+            # Import once. The Disputes Centre owns its case workflow; a
+            # read/refresh must not undo investigating, resolved or dismissed
+            # statuses. Explicit rental-safety decisions are mirrored below.
             continue
         stamp = incident.created or utcnow()
         dispute = Dispute(
@@ -177,6 +172,35 @@ async def _event(
     await _touch(dispute)
     await db.flush()
     return row
+
+
+async def mirror_legacy_decision(
+    db: AsyncSession, *, incident: RentalIncident, admin: User, action: str
+) -> None:
+    """Mirror an explicit rental-safety decision, not a report read.
+
+    Case closure in the Disputes Centre does not confirm a strike, dismiss
+    a strike, or change account standing. Those remain rental-safety actions.
+    """
+    dispute = await db.scalar(
+        select(Dispute).where(
+            Dispute.legacy_source == "rental_incident",
+            Dispute.legacy_id == incident.id,
+        ).with_for_update()
+    )
+    if dispute is None:
+        # The next import will start with the incident's current decision.
+        return
+    dispute.status = _incident_status(incident.state)
+    summary = incident.resolution or f"Rental safety decision: {action}"
+    if dispute.status in {"resolved", "dismissed"}:
+        dispute.resolution_json = json.dumps({
+            "outcome": "dismissed" if dispute.status == "dismissed" else "no_action",
+            "summary": summary,
+            "actions": {},
+        })
+    await _event(db, dispute, kind="status", author_id=admin.id,
+                 body=f"Rental safety decision: {action}. {summary}", visibility="internal")
 
 
 async def _notify(db: AsyncSession, user_id: str | None, *, title: str, body: str, dispute_id: str) -> None:
