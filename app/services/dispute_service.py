@@ -20,7 +20,7 @@ from app.services.admin_display import user_card
 from app.services.admin_moderation import ban_user, suspend_user
 from app.services.admin_support import send_admin_message
 from app.services.platform_settings import setting
-from app.services.realtime import queue_event
+from app.services.realtime import queue_event, queue_badge_refresh
 
 TYPES = {"dispute", "report"}
 CATEGORIES = {
@@ -231,7 +231,7 @@ async def _notify_admins(db: AsyncSession, *, title: str, body: str, dispute_id:
             )
         )
     if admin_ids:
-        queue_event(db, admin_ids, "badges.updated", {})
+        queue_badge_refresh(db, admin_ids)
 
 
 def _party_ids(dispute: Dispute) -> set[str]:

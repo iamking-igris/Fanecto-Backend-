@@ -12,11 +12,13 @@ from collections import defaultdict
 from typing import Any, Iterable
 
 from fastapi import WebSocket
-from sqlalchemy import event
+from sqlalchemy import event, inspect, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
-from app.models.platform import Notification
+from app.models.platform import Notification, SupportTicket
+from app.models.ops import Dispute
+from app.models.user import User
 
 logger = logging.getLogger(__name__)
 
@@ -126,6 +128,19 @@ def queue_badge_refresh(db: AsyncSession, user_ids: Iterable[str]) -> None:
 
 @event.listens_for(Session, "before_flush")
 def _capture_notification_changes(session: Session, _flush_context, _instances) -> None:
+    # Admin queues are shared: a decision by one admin must clear the
+    # badge for every connected admin, not just the affected user.
+    for obj in session.new.union(session.dirty).union(session.deleted):
+        field = (
+            "status" if isinstance(obj, (Dispute, SupportTicket))
+            else "verification_status" if isinstance(obj, User) else None
+        )
+        if field and (
+            obj in session.new or obj in session.deleted
+            or inspect(obj).attrs[field].history.has_changes()
+        ):
+            session.info["realtime_admin_badges"] = True
+            break
     session.info["_realtime_new_notifications"] = [
         obj for obj in session.new if isinstance(obj, Notification)
     ]
@@ -176,18 +191,24 @@ async def flush_session_events(db: AsyncSession) -> None:
     """Broadcast queued events and refreshed badge counts. Never raises."""
     events = db.info.pop("realtime_events", [])
     badge_users = set(db.info.pop("realtime_badge_users", set()) or [])
+    refresh_admins = db.info.pop("realtime_admin_badges", False)
     try:
         for item in events:
             await notify_users(item["user_ids"], item["type"], item.get("payload"))
             badge_users.update(item["user_ids"])
-        if not badge_users:
+        if not badge_users and not refresh_admins:
             return
         from app.database.session import get_session_factory
-        from app.models.user import User
         from app.services.badges import badge_summary
 
         factory = get_session_factory()
         async with factory() as session:
+            if refresh_admins:
+                connected = manager.connected_user_ids()
+                if connected:
+                    badge_users.update(await session.scalars(
+                        select(User.id).where(User.role == "admin", User.id.in_(connected))
+                    ))
             for user_id in badge_users:
                 user = await session.get(User, user_id)
                 if user is None:
@@ -201,3 +222,4 @@ async def flush_session_events(db: AsyncSession) -> None:
 def discard_session_events(db: AsyncSession) -> None:
     db.info.pop("realtime_events", None)
     db.info.pop("realtime_badge_users", None)
+    db.info.pop("realtime_admin_badges", None)

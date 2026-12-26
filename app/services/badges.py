@@ -1,38 +1,16 @@
 """Fast navbar badge counts for the signed-in user."""
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.inspection import Inspection
+from app.models.inspection import Inspection, InspectionQuote
 from app.models.messaging import ConversationParticipant, Message
-from app.models.platform import AgentAgreement, Notification
+from app.models.platform import AgentAgreement, Notification, SupportTicket
 from app.models.property import Property
 from app.models.user import User
-
-STUDENT_ATTENTION = {
-    "requested",
-    "payment_pending",
-    "awaiting_property_authorization",
-    "confirmed",
-    "scheduled",
-    "in_progress",
-    "report_ready",
-}
-INSPECTOR_ATTENTION = {
-    "requested",
-    "payment_pending",
-    "paid",
-    "awaiting_property_authorization",
-    "confirmed",
-    "scheduled",
-    "in_progress",
-}
-MANAGER_ATTENTION = {
-    "awaiting_property_authorization",
-}
-PENDING_RESCHEDULE = "pending"
-
 
 async def unread_message_count(db: AsyncSession, user_id: str) -> int:
     result = await db.scalar(
@@ -67,7 +45,7 @@ async def unread_notification_count(db: AsyncSession, user_id: str) -> int:
 
 
 async def pending_agreement_count(db: AsyncSession, user: User) -> int:
-    if user.role not in {"landlord", "agent", "admin"}:
+    if user.role not in {"landlord", "agent"}:
         return 0
     clauses = [
         AgentAgreement.status == "pending",
@@ -75,65 +53,72 @@ async def pending_agreement_count(db: AsyncSession, user: User) -> int:
         AgentAgreement.proposer_id.is_not(None),
         AgentAgreement.proposer_id != user.id,
     ]
-    if user.role != "admin":
-        clauses.append(
-            or_(AgentAgreement.landlord_id == user.id, AgentAgreement.agent_id == user.id)
-        )
+    clauses.append(
+        or_(AgentAgreement.landlord_id == user.id, AgentAgreement.agent_id == user.id)
+    )
     result = await db.scalar(select(func.count()).where(*clauses))
     return int(result or 0)
 
 
 async def pending_inspection_count(db: AsyncSession, user: User) -> int:
-    pending_reschedule = Inspection.reschedule_status == PENDING_RESCHEDULE
-    if user.role in {"student", "seeker"}:
-        result = await db.scalar(
-            select(func.count()).where(
-                Inspection.seeker_id == user.id,
-                or_(Inspection.status.in_(STUDENT_ATTENTION), pending_reschedule),
-            )
+    # Only count jobs with an available next action for the viewer.
+    # Admin inspection and agreement pages are oversight, not work queues.
+    from app.services.inspection_service import SUGGESTABLE_STATUSES
+
+    if user.role not in {"student", "seeker", "inspector", "landlord", "agent"}:
+        return 0
+
+    role = user.role
+    if role in {"student", "seeker"}:
+        sender_roles = ("landlord", "agent", "admin", "inspector")
+    elif role == "inspector":
+        sender_roles = ("landlord", "agent", "admin", "student", "seeker")
+    else:
+        sender_roles = ("student", "seeker", "inspector")
+
+    reschedule = and_(
+        Inspection.status.in_(SUGGESTABLE_STATUSES),
+        Inspection.suggested_scheduled_at.is_not(None),
+        or_(
+            Inspection.reschedule_status == "pending",
+            and_(Inspection.reschedule_status == "none",
+                 Inspection.property_authorization_status == "reschedule_suggested"),
+        ),
+        or_(Inspection.suggested_by_user_id.is_(None), Inspection.suggested_by_user_id != user.id),
+        or_(Inspection.suggested_by_role.in_(sender_roles), Inspection.suggested_by_role.is_(None)),
+    )
+    stmt = select(func.count()).select_from(Inspection)
+    if role in {"student", "seeker"}:
+        actionable_quote = select(InspectionQuote.id).where(
+            InspectionQuote.inspection_id == Inspection.id,
+            InspectionQuote.status.in_(("awaiting_student", "accepted")),
+            or_(InspectionQuote.expires_at.is_(None),
+                InspectionQuote.expires_at > datetime.now(timezone.utc)),
+        ).exists()
+        attention = or_(
+            and_(Inspection.status == "payment_pending", actionable_quote),
+            reschedule,
         )
-        return int(result or 0)
-    if user.role == "inspector":
-        result = await db.scalar(
-            select(func.count()).where(
-                Inspection.inspector_id == user.id,
-                or_(Inspection.status.in_(INSPECTOR_ATTENTION), pending_reschedule),
-            )
+        stmt = stmt.where(Inspection.seeker_id == user.id, attention)
+    elif role == "inspector":
+        attention = or_(
+            Inspection.status.in_(("requested", "confirmed", "scheduled", "in_progress")),
+            reschedule,
         )
-        return int(result or 0)
-    if user.role == "landlord":
-        result = await db.scalar(
-            select(func.count())
-            .select_from(Inspection)
-            .join(Property, Property.id == Inspection.property_id)
-            .where(
-                Property.owner_user_id == user.id,
-                or_(Inspection.status.in_(MANAGER_ATTENTION), pending_reschedule),
-            )
+        stmt = stmt.where(Inspection.inspector_id == user.id, attention)
+    else:
+        # Access approval remains pending until a manager acts, not while their
+        # own proposed alternative is waiting for another participant.
+        attention = or_(
+            and_(Inspection.status == "awaiting_property_authorization",
+                 Inspection.property_authorization_status == "pending"),
+            reschedule,
         )
-        return int(result or 0)
-    if user.role == "agent":
-        result = await db.scalar(
-            select(func.count())
-            .select_from(Inspection)
-            .join(Property, Property.id == Inspection.property_id)
-            .where(
-                Property.agent_user_id == user.id,
-                or_(Inspection.status.in_(MANAGER_ATTENTION), pending_reschedule),
-            )
+        manager = Property.owner_user_id if role == "landlord" else Property.agent_user_id
+        stmt = stmt.join(Property, Property.id == Inspection.property_id).where(
+            manager == user.id, attention,
         )
-        return int(result or 0)
-    if user.role == "admin":
-        result = await db.scalar(
-            select(func.count()).where(
-                or_(
-                    Inspection.status.in_(MANAGER_ATTENTION | INSPECTOR_ATTENTION),
-                    pending_reschedule,
-                )
-            )
-        )
-        return int(result or 0)
-    return 0
+    return int(await db.scalar(stmt) or 0)
 
 
 async def badge_summary(db: AsyncSession, user: User) -> dict[str, int]:
@@ -147,4 +132,10 @@ async def badge_summary(db: AsyncSession, user: User) -> dict[str, int]:
         from app.services.dispute_service import open_dispute_count
 
         payload["disputes_open"] = await open_dispute_count(db)
+        payload["identity_pending"] = int(await db.scalar(
+            select(func.count()).where(User.verification_status == "pending")
+        ) or 0)
+        payload["support_open"] = int(await db.scalar(
+            select(func.count()).where(SupportTicket.status.in_(("submitted", "reviewing")))
+        ) or 0)
     return payload
