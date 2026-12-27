@@ -117,3 +117,25 @@ async def test_outbox_delivery_retry_preference_and_privacy(client, monkeypatch)
         await db.commit()
         failed = await db.scalar(select(EmailJob).where(EmailJob.user_id == person.id, EmailJob.subject == "Security update"))
         assert failed.status == "pending" and failed.attempts == 1 and failed.sent_at is None
+
+
+def test_oauth_only_recovery_is_private_and_queued(client, monkeypatch):
+    _enable(monkeypatch)
+    _, user = _register(client, "student")
+    with sqlite3.connect(os.environ["DATABASE_URL"].split("///", 1)[1]) as conn:
+        conn.execute("update users set password_hash=null where id=?", (user["id"],))
+    response = client.post(ROOT + "/password/forgot", json={"email": user["email"].upper()})
+    unknown = client.post(ROOT + "/password/forgot", json={"email": "missing@example.com"})
+    assert response.status_code == 200 and response.json() == unknown.json()
+    jobs = _rows("select subject,token_id from email_jobs where user_id=? and category='security'", (user["id"],))
+    assert jobs == [("Sign in to Fanecto", None)]
+    client.post(ROOT + "/password/forgot", json={"email": user["email"]})
+    assert _rows("select count(*) from email_jobs where user_id=? and category='security'", (user["id"],)) == [(1,)]
+
+
+def test_configuration_diagnostic_does_not_expose_secrets(monkeypatch):
+    from app.integrations.email.factory import email_config_issues
+    _enable(monkeypatch)
+    assert email_config_issues() == []
+    monkeypatch.setattr(get_settings(), "email_api_key", " ")
+    assert email_config_issues() == ["EMAIL_API_KEY"]

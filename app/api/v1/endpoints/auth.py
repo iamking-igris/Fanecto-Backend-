@@ -121,11 +121,13 @@ def _allow_request(request: Request, purpose: str) -> bool:
 async def forgot_password(body: PasswordForgotRequest, request: Request, db: AsyncSession = Depends(get_db)):
     from app.services.email_delivery import request_reset
     started = monotonic()
-    if _allow_request(request, "forgot"):
-        await request_reset(db, str(body.email))
+    if not _allow_request(request, "forgot"):
+        from app.core.exceptions import FanectoError
+        raise FanectoError("Too many requests. Please try again in a minute.", status_code=429)
+    await request_reset(db, str(body.email))
     # No provider round-trip or fast account-specific response.
     await asyncio.sleep(max(0, 0.2 - (monotonic() - started)))
-    return {"ok": True, "message": "If that account exists, a reset link will be sent."}
+    return {"ok": True, "message": "Password recovery request received. Check your inbox and spam folder."}
 
 
 @router.post("/password/reset")

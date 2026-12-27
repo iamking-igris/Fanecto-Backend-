@@ -288,18 +288,22 @@ async def diagnose(service: str, db: AsyncSession = Depends(get_db),
     elif service == "payments":
         result = "Payment credentials present · configuration only" if cfg.payment_secret_key else result
     else:
-        from app.integrations.email.factory import email_ready, get_email_provider
+        from app.integrations.email.factory import email_config_issues, get_email_provider
+        from app.integrations.email.resend import EmailProviderError
         from app.integrations.email.base import EmailMessage
-        if not email_ready():
-            result = "Email delivery disabled or incomplete · configure EMAIL_ENABLED, EMAIL_PROVIDER, EMAIL_API_KEY, EMAIL_FROM and FRONTEND_URL"
+        issues = email_config_issues()
+        if issues:
+            result = "Email configuration incomplete · " + ", ".join(issues)
         else:
-            if not admin.email_verified_at:
-                raise HTTPException(409, "Verify your admin email first")
+            # An admin-only, rate-limited test to the admin's own address must
+            # work even before email verification is working.
             try:
                 await get_email_provider().send(EmailMessage(admin.email, "Fanecto service test", "Test sent from Fanecto Admin."))
                 result = "Accepted by Resend · check your inbox"
-            except Exception:
-                result = "Email provider rejected the request or could not be reached"
+            except EmailProviderError as exc:
+                result = f"Resend rejected the request · HTTP {exc.status_code}"
+            except Exception as exc:
+                result = f"Email provider could not be reached · {type(exc).__name__}"
     db.add(AuditLog(actor_id=admin.id, action="diagnostic." + service, target=service, reason=result))
     return {"result": result, "ms": round((time.monotonic() - start) * 1000), "at": now}
 

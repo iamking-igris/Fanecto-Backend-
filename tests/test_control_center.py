@@ -37,12 +37,13 @@ def test_support_and_mail(client, monkeypatch):
         if key.lower().endswith("_proxy"):
             monkeypatch.delenv(key)
     from app.core.config import get_settings
+    monkeypatch.setattr(get_settings(), "session_secret", "test-diagnostic-secret-32-characters")
     token, actor = _register(client, "seeker")
     headers = _auth(token)
     ticket = client.post("/api/v1/support/tickets", headers=headers,
                          json={"category": "general", "subject": "Need help", "description": "Test ticket"})
     path = "/api/v1/admin/operations/support/" + ticket.json()["id"]
-    _db_exec("UPDATE users SET role='admin', email_verified_at=CURRENT_TIMESTAMP WHERE id=?", (actor["id"],))
+    _db_exec("UPDATE users SET role='admin', email_verified_at=NULL WHERE id=?", (actor["id"],))
     for action in ["review", "resolve", "reopen"]:
         assert client.post(path, headers=headers, json={"action":action,"reason":"Test decision"}).status_code == 200
 
@@ -52,6 +53,7 @@ def test_support_and_mail(client, monkeypatch):
         return httpx.Response(202)
 
     monkeypatch.setattr(httpx.AsyncClient, "post", capture)
+    monkeypatch.setattr(get_settings(), "email_enabled", True)
     monkeypatch.setattr(get_settings(), "email_provider", "resend")
     monkeypatch.setattr(get_settings(), "email_api_key", "test-only")
     result = client.post("/api/v1/admin/diagnostics/email", headers=headers, json={"to":"other@example.com"})
