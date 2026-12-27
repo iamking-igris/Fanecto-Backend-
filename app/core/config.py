@@ -54,7 +54,7 @@ class Settings(BaseSettings):
     email_test_events: bool = False
     email_provider: str = ""
     email_api_key: str = ""
-    email_from: str = "noreply@fanecto.ng"
+    email_from: str = "Fanecto <noreply@fanecto.com>"
 
     rental_fee_rate: float = Field(default=0.05, ge=0.05, le=0.05)
     inspection_platform_rate: float = Field(default=0.20, ge=0.20, le=0.20)

@@ -9,6 +9,7 @@ from app.database.base import Base
 from app.models.inspection import Inspection, InspectionQuote
 from app.models.messaging import Conversation
 from app.models.payment import LedgerEntry, Payment, Refund
+from app.models.email import EmailJob
 from app.models.roommate import RoommateConnection, RoommateListing
 from app.models.user import User
 from app.services import hosted_collection as h
@@ -17,6 +18,10 @@ from app.services.roommate_service import decide_connection, request_connection
 
 @pytest.mark.asyncio
 async def test_hosted_collection_is_idempotent_and_unlocks_only_after_verified(monkeypatch):
+    from test_email_delivery import _enable
+    from app.core.config import get_settings
+    _enable(monkeypatch)
+    monkeypatch.setattr(get_settings(), "email_test_events", True)
     monkeypatch.setattr(h.checkout, "mode", lambda: "paystack_test")
     initialized = []
     verified = set()
@@ -54,6 +59,7 @@ async def test_hosted_collection_is_idempotent_and_unlocks_only_after_verified(m
             with pytest.raises(NotFoundError):
                 await h.confirm(db, init["reference"], owner)
             assert (await h.confirm(db, init["reference"], student))["status"] == "pending"
+            assert await db.scalar(select(func.count()).select_from(EmailJob).where(EmailJob.category == "payment")) == 0
             verified.add(init["reference"])
             assert (await h.confirm(db, init["reference"], student))["status"] == "captured"
             assert (await h.confirm(db, init["reference"]))["status"] == "captured"
@@ -81,6 +87,8 @@ async def test_hosted_collection_is_idempotent_and_unlocks_only_after_verified(m
             assert await db.scalar(select(func.count()).select_from(Conversation).where(Conversation.context == "roommate")) == 1
             assert await db.scalar(select(func.count()).select_from(Payment)) == 2
             assert await db.scalar(select(func.count()).select_from(LedgerEntry)) == 2
+            confirmations = (await db.scalars(select(EmailJob.subject).where(EmailJob.category == "payment", EmailJob.user_id == student.id))).all()
+            assert sorted(confirmations) == ["Test · Inspection payment confirmed", "Test · Roommate payment confirmed"]
     finally:
         await engine.dispose()
 

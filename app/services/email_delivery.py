@@ -8,7 +8,6 @@ import logging
 import secrets
 import uuid
 from datetime import datetime, timedelta, timezone
-from html import escape
 from urllib.parse import urlencode, urlsplit
 
 from sqlalchemy import case, delete, event, func, inspect, select
@@ -18,7 +17,7 @@ from sqlalchemy.orm import Session
 from app.core.config import get_settings
 from app.core.exceptions import FanectoError, ValidationAppError
 from app.core.security import hash_password, hash_token
-from app.integrations.email.base import EmailMessage
+from app.integrations.email.templates import build_email
 from app.integrations.email.factory import email_ready, get_email_provider, email_config_issues
 from app.integrations.email.resend import EmailProviderError
 from app.models.email import AccountEmailToken, EmailJob
@@ -71,7 +70,7 @@ def account_token_value(identifier, purpose):
     return f"{identifier}.{signature}"
 
 
-async def issue_link(db: AsyncSession, user: User, purpose: str):
+async def issue_link(db: AsyncSession, user: User, purpose: str, *, welcome: bool = False):
     if not email_ready():
         return
     stamp = now()
@@ -94,10 +93,16 @@ async def issue_link(db: AsyncSession, user: User, purpose: str):
                 "This Fanecto account uses a connected sign-in provider rather than a password. Open Fanecto and use your usual sign-in provider. Contact support if you need help.", "/login")
     elif purpose == "reset":
         enqueue(db, user.id, "reset", "Reset your Fanecto password",
-                "You requested a password reset. The link expires in 30 minutes. If you did not request this, ignore this email.", token_id=identifier)
+                "We received a request to reset your Fanecto password. Use the button below to choose a new password.\nThis single-use link expires in 30 minutes. If you did not request a reset, you can safely ignore this email; your password will not change.", token_id=identifier)
     else:
-        enqueue(db, user.id, "verify", "Welcome to Fanecto — verify your email",
-                "Confirm your email address to receive account and activity updates. This link expires in 24 hours.", token_id=identifier)
+        subject = "Welcome to Fanecto — verify your email" if welcome else "Verify your Fanecto email"
+        body = (
+            "Thanks for joining Fanecto. We are glad to have you on board!\n"
+            "Your account is ready. Confirm your email to receive important account and activity updates."
+            if welcome else "Confirm your email address to receive important account and activity updates."
+        )
+        enqueue(db, user.id, "verify", subject,
+                body + "\nThis single-use link expires in 24 hours.", token_id=identifier)
 
 
 async def request_reset(db, email):
@@ -158,6 +163,9 @@ def capture_email_events(session, *_):
         if isinstance(item, Notification):
             kind = item.kind or "general"
             title = item.title
+            # Conversation messages (including support chat replies) are in-app only.
+            if kind in {"chat", "message", "messages"} or (kind == "support" and "replied" in title.lower()):
+                continue
             if kind not in WORKFLOW_KINDS and not (title.lower().startswith(("payout", "test payout", "refund"))):
                 continue
             if financial_event(title, kind):
@@ -171,7 +179,27 @@ def capture_email_events(session, *_):
             category = "security" if kind == "moderation" or "payout account updated" in title.lower() else "activity"
             if category == "activity" and not activity_enabled:
                 continue
-            enqueue(session, item.user_id, category, title, "There is an update on your Fanecto account. Sign in to review the details.", safe_path(item.link))
+            body = "There is an update on your Fanecto account. Sign in to review the details."
+            # Only confirmed capture notifications get success copy; pending/review
+            # notifications are not payment confirmations. Existing payment flows
+            # produce these notices once, after their idempotent capture checks.
+            if category == "activity":
+                clean_title = title.removeprefix("Test · ").lower()
+                payment_copy = {
+                    "rent payment confirmed": "A rent payment has been confirmed on Fanecto. Sign in to review the transaction and tenancy details.",
+                    "inspection payment confirmed": "An inspection payment has been confirmed on Fanecto. Sign in to review the payment and next steps for property access.",
+                    "roommate payment confirmed": "Your roommate connection fee has been confirmed. Sign in to view your payment and connection details.",
+                }
+                if clean_title in payment_copy:
+                    category = "payment"
+                    body = payment_copy[clean_title]
+                    if title.startswith("Test · "):
+                        body = "This is a test payment, not a live transaction.\n" + body
+                elif clean_title.startswith("payment under review"):
+                    body = "A payment requires further review. Sign in to check the status and contact support if needed. Do not pay again while the payment is under review."
+                    if title.startswith("Test · "):
+                        body = "This is a test payment, not a live transaction.\n" + body
+            enqueue(session, item.user_id, category, title, body, safe_path(item.link))
         elif activity_enabled and isinstance(item, SupportTicket):
             for admin_id in session.scalars(select(User.id).where(User.role == "admin", User.account_status == "active")):
                 enqueue(session, admin_id, "activity", "New support request", "A support request needs attention.", "/admin/support")
@@ -192,11 +220,11 @@ def capture_email_events(session, *_):
 
 
 def render_email(job, user, link):
-    body = job.body
-    text = body + (f"\n\n{link}" if link else "") + "\n\nFanecto"
-    button = f'<p><a style="background:#a41230;color:white;padding:12px 20px;border-radius:8px;text-decoration:none" href="{escape(link, quote=True)}">{"Reset password" if job.category == "reset" else "Verify email" if job.category == "verify" else "Open Fanecto"}</a></p>' if link else ""
-    html = f'<div style="max-width:540px;margin:auto;font-family:Arial,sans-serif;color:#221b20;padding:24px"><h2 style="color:#a41230;letter-spacing:2px">FANECTO</h2><hr><h1 style="font-size:24px">{escape(job.subject)}</h1><p>{escape(body)}</p>{button}<hr><small>Fanecto · Student housing made simpler</small></div>'
-    return EmailMessage(user.email, job.subject, text, html, job.id)
+    return build_email(
+        to=user.email, subject=job.subject, body=job.body,
+        category=job.category, site=origin(), link=link,
+        first_name=user.first_name, idempotency_key=job.id,
+    )
 
 
 async def deliver_one(db):
@@ -206,7 +234,7 @@ async def deliver_one(db):
     if not job:
         return False
     user = await db.get(User, job.user_id)
-    if not user or (job.category not in SECURITY and (not get_settings().email_transactional_enabled or not user.email_updates or not user.email_verified_at)) or aware(job.created_at) < stamp - timedelta(hours=24):
+    if not user or (job.category not in SECURITY and (not get_settings().email_transactional_enabled or not user.email_updates or not user.email_verified_at or user.account_status != "active")) or aware(job.created_at) < stamp - timedelta(hours=24):
         job.status = "skipped"
         logger.info("Email skipped job=%s category=%s reason=recipient_or_expiry", job.id, job.category)
         return True

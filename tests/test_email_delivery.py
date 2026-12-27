@@ -139,3 +139,89 @@ def test_configuration_diagnostic_does_not_expose_secrets(monkeypatch):
     assert email_config_issues() == []
     monkeypatch.setattr(get_settings(), "email_api_key", " ")
     assert email_config_issues() == ["EMAIL_API_KEY"]
+
+
+def test_brand_template_escapes_text_and_keeps_fallback_links():
+    from app.integrations.email.templates import build_email
+    link = "https://fanecto.example/forgot-password#mode=reset&token=test"
+    message = build_email(to="user@example.com", subject="Reset your password", body="Line one\nLine <two>",
+                          category="reset", site="https://fanecto.example", link=link, first_name="<Ada>")
+    assert "https://fanecto.example/brand/icon.jpg" in message.html_body
+    assert "FANECTO" in message.html_body and "#a1112b" in message.html_body
+    assert "Reset password" in message.html_body
+    assert "Hi &lt;Ada&gt;," in message.html_body
+    assert "Line &lt;two&gt;" in message.html_body and "Line <two>" not in message.html_body
+    assert "mode=reset&amp;token=test" in message.html_body
+    assert link in message.text_body
+    assert "Manage email preferences" not in message.html_body
+
+
+def test_registration_queues_one_welcome_with_verification(client, monkeypatch):
+    _enable(monkeypatch)
+    _, user = _register(client, "agent")
+    jobs = _rows("select category,subject,body,token_id from email_jobs where user_id=?", (user["id"],))
+    assert len(jobs) == 1
+    category, subject, body, identifier = jobs[0]
+    assert category == "verify" and subject.startswith("Welcome to Fanecto")
+    assert "Thanks for joining Fanecto" in body and "24 hours" in body and identifier
+
+
+def test_important_announcement_email_audience_and_consent(client, monkeypatch):
+    from test_frontend_contract import _db_exec
+    _enable(monkeypatch)
+    token, admin = _register(client, "seeker")
+    _, eligible = _register(client, "agent")
+    _, opted_out = _register(client, "agent")
+    _, unverified = _register(client, "agent")
+    _, other_role = _register(client, "student")
+    _, inactive = _register(client, "agent")
+    _db_exec("update users set role='admin' where id=?", (admin["id"],))
+    for person in (eligible, opted_out, other_role, inactive):
+        _db_exec("update users set email_verified_at=CURRENT_TIMESTAMP where id=?", (person["id"],))
+    _db_exec("update users set email_updates=0 where id=?", (opted_out["id"],))
+    _db_exec("update users set account_status='banned' where id=?", (inactive["id"],))
+    path = "/api/v1/admin/announcements"
+    announcement = {"title": "Maintenance <notice>", "message": "We will perform maintenance.\nPlease check updates.", "audience": "agent", "confirmed": True}
+    assert client.post(path, headers=_auth(token), json=announcement).json()["email_recipients"] == 0
+    assert _rows("select count(*) from email_jobs where category='announcement' and subject=?", (announcement["title"],)) == [(0,)]
+    response = client.post(path, headers=_auth(token), json=dict(announcement, send_email=True))
+    assert response.status_code == 200, response.text
+    assert response.json()["email_recipients"] >= 1
+    jobs = _rows("select user_id, body, path from email_jobs where category='announcement' and subject=?", (announcement["title"],))
+    assert (eligible["id"], announcement["message"], "/agent") in jobs
+    assert not set(row[0] for row in jobs) & {opted_out["id"], unverified["id"], other_role["id"], inactive["id"], admin["id"]}
+    assert _rows("select count(*) from notifications where user_id=? and kind='announcement' and title=?", (opted_out["id"], announcement["title"])) == [(2,)]
+    monkeypatch.setattr(get_settings(), "email_transactional_enabled", False)
+    assert client.post(path, headers=_auth(token), json=dict(announcement, send_email=True)).status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_payment_copy_test_mode_and_chat_exclusion(client, monkeypatch):
+    _enable(monkeypatch)
+    _, user = _register(client, "student")
+    from app.integrations.payments import rental_checkout
+    monkeypatch.setattr(rental_checkout, "mode", lambda: "paystack_test")
+    async with get_session_factory()() as db:
+        def notify(title, kind):
+            db.add(Notification(user_id=user["id"], kind=kind, title=title, body="Private details", link="/payments"))
+        notify("Inspection payment confirmed", "inspection")
+        notify("New message", "message")
+        notify("Fanecto Support replied", "support")
+        notify("Student replied to Fanecto Support", "support")
+        await db.commit()
+        assert not (await db.scalars(select(EmailJob).where(EmailJob.user_id == user["id"], EmailJob.category.in_(["activity", "payment"])))).all()
+        monkeypatch.setattr(get_settings(), "email_test_events", True)
+        notify("Inspection payment confirmed", "inspection")
+        notify("Payment under review", "payment")
+        await db.commit()
+        captured = await db.scalar(select(EmailJob).where(EmailJob.user_id == user["id"], EmailJob.category == "payment"))
+        assert captured.subject == "Test · Inspection payment confirmed"
+        assert "not a live transaction" in captured.body and "Private details" not in captured.body
+        pending = await db.scalar(select(EmailJob).where(EmailJob.user_id == user["id"], EmailJob.subject == "Test · Payment under review"))
+        assert pending.category == "activity"
+        monkeypatch.setattr(rental_checkout, "mode", lambda: "paystack")
+        notify("Roommate payment confirmed", "roommate")
+        notify("Rent payment confirmed", "rent")
+        await db.commit()
+        subjects = (await db.scalars(select(EmailJob.subject).where(EmailJob.user_id == user["id"], EmailJob.category == "payment"))).all()
+        assert set(subjects) == {"Test · Inspection payment confirmed", "Roommate payment confirmed", "Rent payment confirmed"}

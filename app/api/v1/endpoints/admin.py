@@ -290,7 +290,8 @@ async def diagnose(service: str, db: AsyncSession = Depends(get_db),
     else:
         from app.integrations.email.factory import email_config_issues, get_email_provider
         from app.integrations.email.resend import EmailProviderError
-        from app.integrations.email.base import EmailMessage
+        from app.integrations.email.templates import build_email
+        from app.services.email_delivery import origin
         issues = email_config_issues()
         if issues:
             result = "Email configuration incomplete · " + ", ".join(issues)
@@ -298,7 +299,11 @@ async def diagnose(service: str, db: AsyncSession = Depends(get_db),
             # An admin-only, rate-limited test to the admin's own address must
             # work even before email verification is working.
             try:
-                await get_email_provider().send(EmailMessage(admin.email, "Fanecto service test", "Test sent from Fanecto Admin."))
+                await get_email_provider().send(build_email(
+                    to=admin.email, subject="Fanecto service test",
+                    body="Your Fanecto email service is working. This test was requested from the Admin API Centre.",
+                    category="diagnostic", site=origin(), first_name=admin.first_name,
+                ))
                 result = "Accepted by Resend · check your inbox"
             except EmailProviderError as exc:
                 result = f"Resend rejected the request · HTTP {exc.status_code}"
@@ -340,6 +345,7 @@ class AnnouncementBody(BaseModel):
     message: str = Field(min_length=1, max_length=1000)
     audience: str
     confirmed: bool = False
+    send_email: bool = False
 
 
 @router.post("/announcements")
@@ -348,19 +354,31 @@ async def announce(body: AnnouncementBody, db: AsyncSession = Depends(get_db), a
         raise HTTPException(422, "Confirm the announcement and enter a title and message")
     if body.audience not in {"all", "student", "seeker", "landlord", "agent", "inspector"}:
         raise HTTPException(422, "Invalid audience")
-    stmt = select(User.id).where(User.account_status == "active", User.role != "admin")
+    from app.integrations.email.factory import email_ready
+    from app.services.email_delivery import enqueue
+    if body.send_email and (not email_ready() or not get_settings().email_transactional_enabled):
+        raise HTTPException(409, "Email updates are unavailable. Publish in-app only or enable email delivery first.")
+    stmt = select(User.id, User.email_verified_at, User.email_updates, User.role).where(User.account_status == "active", User.role != "admin")
     if body.audience != "all":
         stmt = stmt.where(User.role == body.audience)
-    ids = (await db.scalars(stmt.limit(5001))).all()
+    recipients = (await db.execute(stmt.limit(5001))).all()
+    ids = [row.id for row in recipients]
     if len(ids) > 5000:
         raise HTTPException(409, "Audience exceeds 5000. Use a smaller audience.")
     if not ids:
         raise HTTPException(409, "No eligible recipients")
     db.add_all([Notification(user_id=uid, title=body.title.strip(), body=body.message.strip(), kind="announcement") for uid in ids])
+    email_recipients = 0
+    if body.send_email:
+        for row in recipients:
+            if row.email_verified_at and row.email_updates:
+                dashboard = {"landlord": "/landlord", "agent": "/agent", "inspector": "/inspector/dashboard"}.get(row.role, "/dashboard")
+                enqueue(db, row.id, "announcement", body.title.strip(), body.message.strip(), dashboard)
+                email_recipients += 1
     db.add(AuditLog(actor_id=admin.id, action="announcement.publish", target=body.title.strip(),
-                    reason=f"{body.audience} · {len(ids)} recipients"))
+                    reason=f"{body.audience} · {len(ids)} recipients · {email_recipients} email jobs queued"))
     await db.flush()
-    return {"recipients": len(ids)}
+    return {"recipients": len(ids), "email_recipients": email_recipients}
 
 @router.post("/identity/{uid}/document")
 async def identity_document(uid: str, db: AsyncSession = Depends(get_db), admin: User = Depends(require_roles("admin"))):
