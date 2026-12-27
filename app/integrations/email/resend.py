@@ -3,6 +3,12 @@ import httpx
 from app.integrations.email.base import EmailMessage, EmailProvider
 
 
+class EmailProviderError(RuntimeError):
+    def __init__(self, status_code: int):
+        self.status_code = status_code
+        super().__init__(f"Resend HTTP {status_code}")
+
+
 class ResendEmailProvider(EmailProvider):
     name = "resend"
 
@@ -20,4 +26,4 @@ class ResendEmailProvider(EmailProvider):
             response = await client.post("https://api.resend.com/emails", headers=headers, json=payload)
             # Never log provider response bodies, which could contain addresses or secrets.
             if not response.is_success:
-                raise RuntimeError(f"Email provider HTTP {response.status_code}")
+                raise EmailProviderError(response.status_code)

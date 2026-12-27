@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 from html import escape
 from urllib.parse import urlencode, urlsplit
 
-from sqlalchemy import delete, event, inspect, select
+from sqlalchemy import case, delete, event, func, inspect, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
@@ -19,7 +19,8 @@ from app.core.config import get_settings
 from app.core.exceptions import FanectoError, ValidationAppError
 from app.core.security import hash_password, hash_token
 from app.integrations.email.base import EmailMessage
-from app.integrations.email.factory import email_ready, get_email_provider
+from app.integrations.email.factory import email_ready, get_email_provider, email_config_issues
+from app.integrations.email.resend import EmailProviderError
 from app.models.email import AccountEmailToken, EmailJob
 from app.models.platform import Notification, SupportTicket
 from app.models.user import User, SessionToken
@@ -79,13 +80,19 @@ async def issue_link(db: AsyncSession, user: User, purpose: str):
         AccountEmailToken.created_at > stamp - timedelta(hours=1)
     ).order_by(AccountEmailToken.created_at.desc())))
     if len(previous) >= 3 or (previous and aware(previous[0].created_at) > stamp - timedelta(seconds=60)):
+        logger.info("Account email request cooled down purpose=%s", purpose)
         return
     identifier = secrets.token_urlsafe(32)
     token = account_token_value(identifier, purpose)
     db.add(AccountEmailToken(id=identifier, user_id=user.id, purpose=purpose, token_hash=hash_token(token),
                             email=user.email, created_at=stamp,
                             expires_at=stamp + timedelta(minutes=30 if purpose == "reset" else 1440)))
-    if purpose == "reset":
+    if purpose == "reset" and not user.password_hash:
+        # OAuth-only accounts have no local password to reset. Give the mailbox
+        # owner recovery guidance without exposing account type to the caller.
+        enqueue(db, user.id, "security", "Sign in to Fanecto",
+                "This Fanecto account uses a connected sign-in provider rather than a password. Open Fanecto and use your usual sign-in provider. Contact support if you need help.", "/login")
+    elif purpose == "reset":
         enqueue(db, user.id, "reset", "Reset your Fanecto password",
                 "You requested a password reset. The link expires in 30 minutes. If you did not request this, ignore this email.", token_id=identifier)
     else:
@@ -96,9 +103,14 @@ async def issue_link(db: AsyncSession, user: User, purpose: str):
 async def request_reset(db, email):
     if not email_ready():
         raise FanectoError("Email recovery is temporarily unavailable.", status_code=503)
-    user = await db.scalar(select(User).where(User.email == email.lower()).with_for_update())
-    if user and user.password_hash and user.account_status != "banned":
+    matches = list(await db.scalars(select(User).where(
+        func.lower(User.email) == email.strip().lower()).limit(2).with_for_update()))
+    user = matches[0] if len(matches) == 1 else None
+    if user and user.account_status != "banned":
         await issue_link(db, user, "reset")
+        logger.info("Account recovery request processed")
+    else:
+        logger.info("Account recovery request processed without eligible account")
 
 
 async def consume_link(db, token, purpose, new_password=None):
@@ -190,18 +202,20 @@ def render_email(job, user, link):
 async def deliver_one(db):
     stamp = now()
     job = await db.scalar(select(EmailJob).where(EmailJob.status == "pending", EmailJob.next_attempt_at <= stamp)
-                         .order_by(EmailJob.created_at, EmailJob.id).limit(1).with_for_update(skip_locked=True))
+                         .order_by(case((EmailJob.category.in_(SECURITY), 0), else_=1), EmailJob.created_at, EmailJob.id).limit(1).with_for_update(skip_locked=True))
     if not job:
         return False
     user = await db.get(User, job.user_id)
     if not user or (job.category not in SECURITY and (not get_settings().email_transactional_enabled or not user.email_updates or not user.email_verified_at)) or aware(job.created_at) < stamp - timedelta(hours=24):
         job.status = "skipped"
+        logger.info("Email skipped job=%s category=%s reason=recipient_or_expiry", job.id, job.category)
         return True
     link = None
     if job.token_id:
         token = await db.get(AccountEmailToken, job.token_id)
         if not token or token.used_at or aware(token.expires_at) <= stamp or token.email != user.email or (token.purpose == "verify" and user.email_verified_at):
             job.status = "skipped"
+            logger.info("Email skipped job=%s category=%s reason=link_unavailable", job.id, job.category)
             return True
         link = origin() + "/forgot-password#" + urlencode({"mode": token.purpose, "token": account_token_value(token.id, token.purpose)})
     elif job.path:
@@ -212,15 +226,23 @@ async def deliver_one(db):
         job.attempts += 1
         job.status = "failed" if job.attempts >= 5 else "pending"
         job.next_attempt_at = stamp + timedelta(minutes=min(60, 2 ** job.attempts))
-        logger.warning("Email delivery failed job=%s attempt=%s type=%s", job.id, job.attempts, type(exc).__name__)
+        logger.warning("Email delivery failed job=%s category=%s attempt=%s type=%s upstream_status=%s",
+                       job.id, job.category, job.attempts, type(exc).__name__,
+                       exc.status_code if isinstance(exc, EmailProviderError) else "-")
     else:
         job.status = "sent"
         job.sent_at = stamp
+        logger.info("Email accepted by Resend job=%s category=%s", job.id, job.category)
     return True
 
 
 async def email_loop():
     from app.database.session import get_session_factory
+    issues = email_config_issues()
+    if issues:
+        logger.warning("Email worker disabled: configuration fields=%s", ",".join(issues))
+    else:
+        logger.info("Email worker ready (Resend)")
     while True:
         try:
             if email_ready():
@@ -234,5 +256,6 @@ async def email_loop():
                     await db.execute(delete(AccountEmailToken).where(AccountEmailToken.expires_at < cutoff))
                     await db.commit()
         except Exception as exc:
-            logger.warning("Email worker error type=%s", type(exc).__name__)
+            logger.warning("Email worker error type=%s sqlstate=%s", type(exc).__name__,
+                           getattr(getattr(exc, "orig", None), "sqlstate", "-"))
         await asyncio.sleep(15)
