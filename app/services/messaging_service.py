@@ -758,11 +758,16 @@ async def require_open_conversation(db: AsyncSession, *, user: User, conversatio
     return conv
 
 
-async def send_message(db: AsyncSession, *, user: User, conversation_id: str, body: str, kind: str = "text", reply_to_id: str | None = None) -> Message:
+async def send_message(db: AsyncSession, *, user: User, conversation_id: str, body: str, kind: str = "text", reply_to_id: str | None = None, case_source: str | None = None, case_id: str | None = None) -> Message:
     body = (body or "").strip()
     if not body:
         raise ValidationAppError("Message body is required")
     conv = await require_open_conversation(db, user=user, conversation_id=conversation_id)
+    if case_source or case_id:
+        if not case_source or not case_id:
+            raise ValidationAppError("Both case source and ID are required")
+        from app.services.chat_cases import validate_case
+        await validate_case(db, user, conversation_id, case_source, case_id)
     if reply_to_id:
         await require_message(db, conversation_id, reply_to_id)
     if kind == "attachment":
@@ -776,6 +781,8 @@ async def send_message(db: AsyncSession, *, user: User, conversation_id: str, bo
         sender_id=user.id,
         body=body,
         kind=kind,
+        case_source=case_source,
+        case_id=case_id,
     )
     db.add(msg)
     await db.flush()
@@ -869,8 +876,12 @@ async def message_metadata(db: AsyncSession, *, user: User, messages: list[Messa
         metadata.setdefault(mid, {})["reply_to"] = attach_sender(
             message_preview(target), senders.get(target.sender_id)
         )
+    from app.services.chat_cases import case_cards
+    cards = await case_cards(db, user, messages)
     for message in messages:
         metadata.setdefault(message.id, {})
+        if message.id in cards:
+            metadata[message.id]["case_reference"] = cards[message.id]
         metadata[message.id]["sender"] = senders.get(message.sender_id)
         metadata[message.id]["author"] = senders.get(message.sender_id)
     return metadata

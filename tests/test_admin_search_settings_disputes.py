@@ -526,3 +526,56 @@ def test_imported_report_tracks_explicit_rental_safety_decision(client):
     assert detail["resolution"]["summary"] == "False positive"
     assert any("Rental safety decision: dismiss" in item["body"] for item in detail["timeline"])
     assert client.get(base, headers=headers).json()["status"] == "dismissed"
+
+def test_chat_case_references_are_scoped_and_live(client):
+    admin_token, _ = _admin(client)
+    opener_token, opener = _register(client, "student")
+    against_token, against = _register(client, "landlord")
+    stranger_token, stranger = _register(client, "agent")
+    def create(token, kind, party):
+        response = client.post("/api/v1/disputes", headers=_auth(token), json={
+            "type": kind, "category": "behaviour", "subject": "Private reporter subject",
+            "description": "Private report evidence", "against_user_id": party["id"],
+        })
+        assert response.status_code == 200, response.text
+        return response.json()["id"]
+    report = create(opener_token, "report", against)
+    dispute = create(opener_token, "dispute", against)
+    unrelated = create(stranger_token, "report", opener)
+    for case_id in (report, dispute):
+        response = client.post(f"{ROOT}/disputes/{case_id}/message", headers=_auth(admin_token),
+                               json={"body": "We are reviewing this case.", "to": "both"})
+        assert response.status_code == 200, response.text
+    def thread(token):
+        return next(c["id"] for c in client.get("/api/v1/messages/conversations", headers=_auth(token)).json()
+                    if c["context"] == "support")
+    opener_thread = thread(opener_token)
+    against_thread = thread(against_token)
+    def messages(token, cid):
+        response = client.get(f"/api/v1/messages/conversations/{cid}", headers=_auth(token))
+        assert response.status_code == 200, response.text
+        return response.json()
+    cards = {m["case_reference"]["id"]: m["case_reference"] for m in messages(opener_token, opener_thread) if m["case_reference"]}
+    assert cards[report]["type"] == "report"
+    assert cards[dispute]["type"] == "dispute"
+    assert cards[report]["subject"] == "Private reporter subject"
+    assert set(cards[report]) == {"id", "source", "type", "subject", "status"}
+    recipient_cards = {m["case_reference"]["id"]: m["case_reference"] for m in messages(against_token, against_thread) if m["case_reference"]}
+    assert recipient_cards[report]["subject"] == "Behaviour"
+    assert client.get(f"/api/v1/messages/conversations/{against_thread}/cases", headers=_auth(against_token)).status_code == 403
+    picker = client.get(f"/api/v1/messages/conversations/{against_thread}/cases", headers=_auth(admin_token))
+    assert picker.status_code == 200, picker.text
+    assert {c["id"] for c in picker.json()} == {report, dispute}
+    def send(token, cid, case_id):
+        return client.post(f"/api/v1/messages/conversations/{cid}", headers=_auth(token),
+                           json={"body": "Case follow-up", "case_source": "dispute", "case_id": case_id})
+    assert send(admin_token, against_thread, unrelated).status_code == 404
+    assert send(against_token, against_thread, report).status_code == 403
+    sent = send(admin_token, against_thread, report)
+    assert sent.status_code == 200, sent.text
+    assert sent.json()["case_reference"]["id"] == report
+    status = client.post(f"{ROOT}/disputes/{report}/status", headers=_auth(admin_token), json={"status": "resolved"})
+    assert status.status_code == 200, status.text
+    assert all(m["case_reference"]["status"] == "resolved" for m in messages(against_token, against_thread)
+               if m["case_reference"] and m["case_reference"]["id"] == report)
+    assert client.get(f"/api/v1/messages/conversations/{against_thread}", headers=_auth(stranger_token)).status_code == 403
