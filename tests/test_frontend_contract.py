@@ -835,7 +835,7 @@ def test_profile_and_roommate_migration_keeps_existing_rows(tmp_path):
         ).fetchone()
         assert listing == ("Old room", "active", 10_000, None, None, None)
         version = conn.execute("SELECT version_num FROM alembic_version").fetchone()
-        assert version == ("f4b8c21e90a7",)
+        assert version == ("b8a2f06d4e19",)
         assert {"service_areas", "agent_availability", "agent_availability_updated_at"} <= user_columns
         assert {"suspended_until", "status_reason"} <= user_columns
         tables = {

@@ -188,6 +188,7 @@ async def confirm(db, reference, user=None, *, internal_mock=False):
                  actor_role="student", status="pending", note="Awaiting landlord or authorized agent"))
         await ensure_inspection_conversation(db, inspection=job)
         from app.services.inspection_service import add_inspection_notification, queue_inspection_updated
+        await add_inspection_notification(db, user_id=p.payer_id, title="Inspection payment confirmed", body="Your payment is confirmed. Await property access approval.")
         await add_inspection_notification(
             db,
             user_id=job.inspector_id,

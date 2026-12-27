@@ -53,3 +53,5 @@ __all__ = [
     "PlatformSettingChange",
     "RentalIncident",
 ]
+
+from app.models.email import AccountEmailToken, EmailJob

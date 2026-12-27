@@ -10,6 +10,7 @@ class EmailMessage:
     subject: str
     text_body: str
     html_body: str | None = None
+    idempotency_key: str | None = None
 
 
 class EmailProvider(ABC):

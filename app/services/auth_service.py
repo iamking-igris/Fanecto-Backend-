@@ -62,9 +62,11 @@ async def register_user(db: AsyncSession, data: RegisterRequest) -> TokenRespons
     )
     db.add(user)
     await db.flush()
+    from app.services.email_delivery import issue_link
+    await issue_link(db, user, "verify")
     if user.created_at is None:
         await db.refresh(user, attribute_names=["created_at"])
-    token = create_access_token(user_id=user.id, role=user.role)  # type: ignore[arg-type]
+    token = create_access_token(user_id=user.id, role=user.role, extra={"ver": user.auth_version})  # type: ignore[arg-type]
     return TokenResponse(access_token=token, user=UserPublic.model_validate(user))
 
 
@@ -76,7 +78,7 @@ async def login_user(db: AsyncSession, data: LoginRequest) -> TokenResponse:
     from app.services.account_status import ensure_can_authenticate
 
     ensure_can_authenticate(user)
-    token = create_access_token(user_id=user.id, role=user.role)  # type: ignore[arg-type]
+    token = create_access_token(user_id=user.id, role=user.role, extra={"ver": user.auth_version})  # type: ignore[arg-type]
     return TokenResponse(access_token=token, user=UserPublic.model_validate(user))
 
 
@@ -100,8 +102,15 @@ def validated_identity_document_key(key: str, user: User) -> str:
 async def change_password(
     db: AsyncSession, user: User, data: PasswordChangeRequest
 ) -> PasswordChangeResponse:
+    user = await db.get(User, user.id, with_for_update=True, populate_existing=True)
     if not user.password_hash or not verify_password(data.current_password, user.password_hash):
         raise FanectoError("Current password is incorrect")
     user.password_hash = hash_password(data.new_password)
+    from app.services.email_delivery import enqueue, now
+    from app.models.email import AccountEmailToken
+    for token in await db.scalars(select(AccountEmailToken).where(AccountEmailToken.user_id == user.id, AccountEmailToken.purpose == "reset", AccountEmailToken.used_at.is_(None))):
+        token.used_at = now()
+    enqueue(db, user.id, "security", "Your Fanecto password was changed",
+            "Your account password has been changed. If this was not you, contact Fanecto support.", "/login")
     await db.flush()
     return PasswordChangeResponse(ok=True)

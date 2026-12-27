@@ -264,7 +264,6 @@ async def decide(kind: str, uid: str, body: Decision, db: AsyncSession = Depends
 async def diagnose(service: str, db: AsyncSession = Depends(get_db),
                    admin: User = Depends(require_roles("admin"))):
     import time
-    import httpx
     start = time.monotonic()
     cfg = get_settings()
     if service not in {"database", "identity", "email", "storage", "payments"}:
@@ -288,20 +287,19 @@ async def diagnose(service: str, db: AsyncSession = Depends(get_db),
         )) else "R2 configuration incomplete"
     elif service == "payments":
         result = "Payment credentials present · configuration only" if cfg.payment_secret_key else result
-    elif cfg.email_provider.lower() == "resend" and cfg.email_api_key:
-        if not admin.email_verified_at:
-            raise HTTPException(409, "Verify your admin email first")
-        try:
-            async with httpx.AsyncClient(timeout=6) as client:
-                response = await client.post("https://api.resend.com/emails",
-                    headers={"Authorization": f"Bearer {cfg.email_api_key}"},
-                    json={"from": cfg.email_from, "to": [admin.email],
-                          "subject": "Fanecto service test", "text": "Test sent from Fanecto Admin."})
-            result = "Accepted by Resend · check your inbox" if response.is_success else f"Rejected · HTTP {response.status_code}"
-        except httpx.HTTPError:
-            result = "Email provider unreachable or timed out"
     else:
-        result = "No supported email adapter configured · set EMAIL_PROVIDER=resend and sender credentials"
+        from app.integrations.email.factory import email_ready, get_email_provider
+        from app.integrations.email.base import EmailMessage
+        if not email_ready():
+            result = "Email delivery disabled or incomplete · configure EMAIL_ENABLED, EMAIL_PROVIDER, EMAIL_API_KEY, EMAIL_FROM and FRONTEND_URL"
+        else:
+            if not admin.email_verified_at:
+                raise HTTPException(409, "Verify your admin email first")
+            try:
+                await get_email_provider().send(EmailMessage(admin.email, "Fanecto service test", "Test sent from Fanecto Admin."))
+                result = "Accepted by Resend · check your inbox"
+            except Exception:
+                result = "Email provider rejected the request or could not be reached"
     db.add(AuditLog(actor_id=admin.id, action="diagnostic." + service, target=service, reason=result))
     return {"result": result, "ms": round((time.monotonic() - start) * 1000), "at": now}
 
@@ -323,7 +321,8 @@ async def metrics(db: AsyncSession = Depends(get_db), admin: User = Depends(requ
 @router.get("/configuration")
 async def configuration(admin: User = Depends(require_roles("admin"))):
     cfg = get_settings()
-    return {"email_provider": cfg.email_provider or "not configured", "payment_provider": cfg.payment_provider or "not configured",
+    from app.integrations.email.factory import email_ready
+    return {"email_provider": cfg.email_provider or "not configured", "email_ready": email_ready(), "payment_provider": cfg.payment_provider or "not configured",
             "rent_checkout": cfg.rent_checkout, "payout_test_enabled": cfg.payout_test_enabled,
             "payout_live_enabled": cfg.payout_live_enabled,
             "rental_fee_rate": platform_settings.platform_fee_pct() / 100.0,

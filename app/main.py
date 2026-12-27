@@ -17,6 +17,7 @@ from app.core.logging import setup_logging
 from app.database.base import Base
 from app.database.session import get_engine
 from app.services.rent_cleanup import cleanup_loop
+from app.services.email_delivery import email_loop
 from app.services.roommate_service import availability_loop
 from app.services.payment_reconciliation import reconciliation_loop
 import app.models  # noqa: F401
@@ -35,12 +36,13 @@ async def lifespan(_: FastAPI):
     cleanup = asyncio.create_task(cleanup_loop())
     reconciliation = asyncio.create_task(reconciliation_loop())
     availability = asyncio.create_task(availability_loop())
+    email = asyncio.create_task(email_loop())
     try:
         yield
     finally:
-        for task in (cleanup, reconciliation, availability):
+        for task in (cleanup, reconciliation, availability, email):
             task.cancel()
-        for task in (cleanup, reconciliation, availability):
+        for task in (cleanup, reconciliation, availability, email):
             with suppress(asyncio.CancelledError):
                 await task
         await engine.dispose()

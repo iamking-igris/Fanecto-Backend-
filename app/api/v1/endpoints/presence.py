@@ -100,7 +100,7 @@ async def websocket_presence(ws: WebSocket):
                     break
                 async with factory() as db:
                     user = await db.get(User, uid)
-                    if not user or user.account_status != "active":
+                    if not user or user.account_status != "active" or decode_access_token(token).get("ver", 0) != user.auth_version:
                         await ws.close(code=4403)
                         break
                     preference = await db.get(ChatPresence, uid)

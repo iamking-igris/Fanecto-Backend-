@@ -32,6 +32,8 @@ class User(Base):
     campus: Mapped[str | None] = mapped_column(String(200), nullable=True)
     area: Mapped[str | None] = mapped_column(String(128), nullable=True)
     city: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    email_updates: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true")
+    auth_version: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     email_verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     verification_status: Mapped[str] = mapped_column(String(32), default="unverified")
     identity_document_object_key: Mapped[str | None] = mapped_column(String(512), nullable=True)

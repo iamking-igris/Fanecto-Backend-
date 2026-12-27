@@ -346,6 +346,10 @@ async def capture(db, req, prop, mode):
     title = prefix + ("Rent payment confirmed" if accepted else "Payment under review — tenancy not confirmed")
     notice(db, req.to_user_id, title, req)
     notice(db, req.from_user_id, title, req, provider.role if provider else "landlord")
+    if accepted:
+        for uid, role in [(payment.rental_owner_id, "landlord"), (payment.rental_agent_id, "agent")]:
+            if uid and uid not in {req.from_user_id, req.to_user_id}:
+                notice(db, uid, title, req, role)
     chat(db, req, req.to_user_id, title)
     await db.flush()
     return {"payment_id": payment.id, "status": payment.status,
@@ -374,8 +378,14 @@ async def reminders(db, user_id=None):
                 continue
             key = str(uuid.uuid5(uuid.NAMESPACE_URL, f"rent:{req.id}:{uid}:{threshold}"))
             title = ("" if provider == "paystack" else "Test · ") + "Tenancy expiring"
-            await db.execute(insert(Notification).values(
+            inserted = await db.scalar(insert(Notification).values(
                 id=key, user_id=uid, title=title, kind="rent", link=link,
                 body=f"{req.property_title} expires on {req.period_end}.",
-            ).on_conflict_do_nothing(index_elements=["id"]))
+            ).on_conflict_do_nothing(index_elements=["id"]).returning(Notification.id))
+            if inserted:
+                from app.core.config import get_settings
+                from app.services.email_delivery import enqueue
+                cfg = get_settings()
+                if cfg.email_transactional_enabled and (provider == "paystack" or cfg.email_test_events):
+                    enqueue(db, uid, "activity", title, "Your tenancy is approaching its end date. Sign in to review the details.", link)
 

@@ -185,3 +185,17 @@ class AdminUserPublic(UserPublic):
 
 
 TokenResponse.model_rebuild()
+
+
+class PasswordForgotRequest(BaseModel):
+    email: EmailStr
+
+class PasswordResetRequest(BaseModel):
+    token: str = Field(min_length=1, max_length=160)
+    new_password: str = Field(min_length=8, max_length=128)
+
+class EmailVerifyRequest(BaseModel):
+    token: str = Field(min_length=1, max_length=160)
+
+class EmailPreferencesRequest(BaseModel):
+    enabled: bool

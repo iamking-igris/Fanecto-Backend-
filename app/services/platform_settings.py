@@ -390,6 +390,7 @@ def maintenance_blocks(method: str, path: str, role: str | None) -> str | None:
         return None
     allowed = (
         path.endswith("/auth/login"),
+        path.endswith(("/auth/password/forgot", "/auth/password/reset", "/auth/email/verify", "/auth/email/resend")),
         path.endswith("/auth/refresh"),
         "/admin/" in path,
         path.endswith("/platform/config"),

@@ -49,6 +49,9 @@ class Settings(BaseSettings):
     payment_public_key: str = ""
     payment_webhook_secret: str = ""
 
+    email_enabled: bool = False
+    email_transactional_enabled: bool = True
+    email_test_events: bool = False
     email_provider: str = ""
     email_api_key: str = ""
     email_from: str = "noreply@fanecto.ng"
