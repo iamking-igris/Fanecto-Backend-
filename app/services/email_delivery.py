@@ -1,0 +1,238 @@
+"""Transaction-bound email outbox; transport runs outside request transactions."""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import logging
+import secrets
+import uuid
+from datetime import datetime, timedelta, timezone
+from html import escape
+from urllib.parse import urlencode, urlsplit
+
+from sqlalchemy import delete, event, inspect, select
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Session
+
+from app.core.config import get_settings
+from app.core.exceptions import FanectoError, ValidationAppError
+from app.core.security import hash_password, hash_token
+from app.integrations.email.base import EmailMessage
+from app.integrations.email.factory import email_ready, get_email_provider
+from app.models.email import AccountEmailToken, EmailJob
+from app.models.platform import Notification, SupportTicket
+from app.models.user import User, SessionToken
+
+logger = logging.getLogger(__name__)
+SECURITY = {"reset", "verify", "security"}
+WORKFLOW_KINDS = {"rent", "payment", "inspection", "roommate", "agreement", "dispute", "support", "moderation", "verification"}
+
+
+def now():
+    return datetime.now(timezone.utc)
+
+
+def aware(value):
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
+
+
+def origin():
+    cfg = get_settings()
+    url = urlsplit(cfg.frontend_url.strip())
+    if url.scheme not in {"http", "https"} or not url.hostname or url.username or url.password:
+        raise RuntimeError("Configure FRONTEND_URL")
+    if cfg.environment != "development" and (url.scheme != "https" or url.hostname in {"localhost", "127.0.0.1"}):
+        raise RuntimeError("Configure a public HTTPS FRONTEND_URL")
+    return f"{url.scheme}://{url.netloc}"
+
+
+def safe_path(path):
+    if isinstance(path, str) and path.startswith("/") and not path.startswith("//") and "\\" not in path and not any(ord(c) < 32 for c in path):
+        return path
+    return "/settings"
+
+
+def enqueue(db, user_id, category, subject, body, path=None, token_id=None):
+    if not user_id or not email_ready():
+        return
+    stamp = now()
+    db.add(EmailJob(id=str(uuid.uuid4()), user_id=user_id, category=category,
+                    subject=subject[:200], body=body, path=path, token_id=token_id,
+                    status="pending", attempts=0, created_at=stamp, next_attempt_at=stamp))
+
+
+def account_token_value(identifier, purpose):
+    # The DB holds only an identifier and hash; the actual link requires
+    # a server-side HMAC secret and is reconstructed only by the sender.
+    signature = hmac.new(get_settings().session_secret.encode(),
+                         f"fanecto-email:{purpose}:{identifier}".encode(), hashlib.sha256).hexdigest()
+    return f"{identifier}.{signature}"
+
+
+async def issue_link(db: AsyncSession, user: User, purpose: str):
+    if not email_ready():
+        return
+    stamp = now()
+    previous = list(await db.scalars(select(AccountEmailToken).where(
+        AccountEmailToken.user_id == user.id, AccountEmailToken.purpose == purpose,
+        AccountEmailToken.created_at > stamp - timedelta(hours=1)
+    ).order_by(AccountEmailToken.created_at.desc())))
+    if len(previous) >= 3 or (previous and aware(previous[0].created_at) > stamp - timedelta(seconds=60)):
+        return
+    identifier = secrets.token_urlsafe(32)
+    token = account_token_value(identifier, purpose)
+    db.add(AccountEmailToken(id=identifier, user_id=user.id, purpose=purpose, token_hash=hash_token(token),
+                            email=user.email, created_at=stamp,
+                            expires_at=stamp + timedelta(minutes=30 if purpose == "reset" else 1440)))
+    if purpose == "reset":
+        enqueue(db, user.id, "reset", "Reset your Fanecto password",
+                "You requested a password reset. The link expires in 30 minutes. If you did not request this, ignore this email.", token_id=identifier)
+    else:
+        enqueue(db, user.id, "verify", "Welcome to Fanecto — verify your email",
+                "Confirm your email address to receive account and activity updates. This link expires in 24 hours.", token_id=identifier)
+
+
+async def request_reset(db, email):
+    if not email_ready():
+        raise FanectoError("Email recovery is temporarily unavailable.", status_code=503)
+    user = await db.scalar(select(User).where(User.email == email.lower()).with_for_update())
+    if user and user.password_hash and user.account_status != "banned":
+        await issue_link(db, user, "reset")
+
+
+async def consume_link(db, token, purpose, new_password=None):
+    error = ValidationAppError("This link is invalid or expired. Request a new one.")
+    identifier, separator, _ = token.partition(".")
+    if not separator or len(identifier) > 64 or not hmac.compare_digest(token, account_token_value(identifier, purpose)):
+        raise error
+    # Lock the account first, then read token state. This serialises concurrent
+    # reset attempts, including different links for the same user.
+    row = await db.get(AccountEmailToken, identifier)
+    if not row:
+        raise error
+    user = await db.get(User, row.user_id, with_for_update=True, populate_existing=True)
+    row = await db.get(AccountEmailToken, identifier, with_for_update=True, populate_existing=True)
+    stamp = now()
+    if not user or not row or row.purpose != purpose or row.used_at or aware(row.expires_at) <= stamp or row.email != user.email or not hmac.compare_digest(row.token_hash, hash_token(token)):
+        raise error
+    row.used_at = stamp
+    user.email_verified_at = user.email_verified_at or stamp
+    if purpose == "reset":
+        if not user.password_hash or user.account_status == "banned":
+            raise error
+        user.password_hash = hash_password(new_password)
+        user.auth_version = (user.auth_version or 0) + 1
+        for other in await db.scalars(select(AccountEmailToken).where(AccountEmailToken.user_id == user.id, AccountEmailToken.purpose == "reset", AccountEmailToken.used_at.is_(None))):
+            other.used_at = stamp
+        for session in await db.scalars(select(SessionToken).where(SessionToken.user_id == user.id, SessionToken.revoked_at.is_(None))):
+            session.revoked_at = stamp
+        enqueue(db, user.id, "security", "Your Fanecto password was changed",
+                "Your password was reset. If this was not you, contact Fanecto support immediately.", "/login")
+    await db.flush()
+
+
+def financial_event(title, kind):
+    return kind in {"rent", "payment"} or any(word in title.lower() for word in ("payment", "payout", "refund", "settlement", "paid inspection", "awaiting property access", "connection ready"))
+
+
+@event.listens_for(Session, "before_flush")
+def capture_email_events(session, *_):
+    if not email_ready():
+        return
+    activity_enabled = get_settings().email_transactional_enabled
+    from app.integrations.payments.rental_checkout import mode
+    for item in list(session.new):
+        if isinstance(item, Notification):
+            kind = item.kind or "general"
+            title = item.title
+            if kind not in WORKFLOW_KINDS and not (title.lower().startswith(("payout", "test payout", "refund"))):
+                continue
+            if financial_event(title, kind):
+                is_test = mode() != "paystack" or title.lower().startswith("test")
+                if is_test and not get_settings().email_test_events:
+                    continue
+                if is_test and not title.lower().startswith("test"):
+                    title = "Test · " + title
+            # Do not copy private chat, evidence, financial details, or account
+            # numbers into email. The authenticated dashboard holds the details.
+            category = "security" if kind == "moderation" or "payout account updated" in title.lower() else "activity"
+            if category == "activity" and not activity_enabled:
+                continue
+            enqueue(session, item.user_id, category, title, "There is an update on your Fanecto account. Sign in to review the details.", safe_path(item.link))
+        elif activity_enabled and isinstance(item, SupportTicket):
+            for admin_id in session.scalars(select(User.id).where(User.role == "admin", User.account_status == "active")):
+                enqueue(session, admin_id, "activity", "New support request", "A support request needs attention.", "/admin/support")
+    if not activity_enabled:
+        return
+    for user in list(session.dirty):
+        if not isinstance(user, User):
+            continue
+        state = inspect(user)
+        if state.attrs.verification_status.history.has_changes():
+            if user.verification_status == "pending":
+                for admin_id in session.scalars(select(User.id).where(User.role == "admin", User.account_status == "active")):
+                    enqueue(session, admin_id, "activity", "Identity verification awaiting review", "A new identity check requires review.", "/admin/verification")
+            elif user.verification_status in {"verified", "rejected"}:
+                enqueue(session, user.id, "activity", "Identity verification updated", "Sign in to view your verification result.", "/settings")
+        if state.attrs.fanecto_verified.history.has_changes():
+            enqueue(session, user.id, "activity", "Fanecto Verified status updated", "Sign in to view your account status.", "/settings")
+
+
+def render_email(job, user, link):
+    body = job.body
+    text = body + (f"\n\n{link}" if link else "") + "\n\nFanecto"
+    button = f'<p><a style="background:#a41230;color:white;padding:12px 20px;border-radius:8px;text-decoration:none" href="{escape(link, quote=True)}">{"Reset password" if job.category == "reset" else "Verify email" if job.category == "verify" else "Open Fanecto"}</a></p>' if link else ""
+    html = f'<div style="max-width:540px;margin:auto;font-family:Arial,sans-serif;color:#221b20;padding:24px"><h2 style="color:#a41230;letter-spacing:2px">FANECTO</h2><hr><h1 style="font-size:24px">{escape(job.subject)}</h1><p>{escape(body)}</p>{button}<hr><small>Fanecto · Student housing made simpler</small></div>'
+    return EmailMessage(user.email, job.subject, text, html, job.id)
+
+
+async def deliver_one(db):
+    stamp = now()
+    job = await db.scalar(select(EmailJob).where(EmailJob.status == "pending", EmailJob.next_attempt_at <= stamp)
+                         .order_by(EmailJob.created_at, EmailJob.id).limit(1).with_for_update(skip_locked=True))
+    if not job:
+        return False
+    user = await db.get(User, job.user_id)
+    if not user or (job.category not in SECURITY and (not get_settings().email_transactional_enabled or not user.email_updates or not user.email_verified_at)) or aware(job.created_at) < stamp - timedelta(hours=24):
+        job.status = "skipped"
+        return True
+    link = None
+    if job.token_id:
+        token = await db.get(AccountEmailToken, job.token_id)
+        if not token or token.used_at or aware(token.expires_at) <= stamp or token.email != user.email or (token.purpose == "verify" and user.email_verified_at):
+            job.status = "skipped"
+            return True
+        link = origin() + "/forgot-password#" + urlencode({"mode": token.purpose, "token": account_token_value(token.id, token.purpose)})
+    elif job.path:
+        link = origin() + safe_path(job.path)
+    try:
+        await get_email_provider().send(render_email(job, user, link))
+    except Exception as exc:
+        job.attempts += 1
+        job.status = "failed" if job.attempts >= 5 else "pending"
+        job.next_attempt_at = stamp + timedelta(minutes=min(60, 2 ** job.attempts))
+        logger.warning("Email delivery failed job=%s attempt=%s type=%s", job.id, job.attempts, type(exc).__name__)
+    else:
+        job.status = "sent"
+        job.sent_at = stamp
+    return True
+
+
+async def email_loop():
+    from app.database.session import get_session_factory
+    while True:
+        try:
+            if email_ready():
+                async with get_session_factory()() as db:
+                    for _ in range(10):
+                        if not await deliver_one(db):
+                            break
+                        await db.commit()
+                    cutoff = now() - timedelta(days=7)
+                    await db.execute(delete(EmailJob).where(EmailJob.created_at < cutoff))
+                    await db.execute(delete(AccountEmailToken).where(AccountEmailToken.expires_at < cutoff))
+                    await db.commit()
+        except Exception as exc:
+            logger.warning("Email worker error type=%s", type(exc).__name__)
+        await asyncio.sleep(15)

@@ -31,6 +31,8 @@ async def get_current_user(
     user = result.scalar_one_or_none()
     if not user:
         raise UnauthorizedError("User not found")
+    if payload.get("ver", 0) != user.auth_version:
+        raise UnauthorizedError("Session expired; sign in again")
     from app.services.account_status import ensure_can_authenticate, ensure_write_allowed
 
     ensure_can_authenticate(user)
@@ -38,7 +40,7 @@ async def get_current_user(
         ensure_write_allowed(user, request.method)
     if user.role == "landlord" and request and request.method not in ("GET", "HEAD", "OPTIONS"):
         route = request.scope["route"].path
-        if not route.endswith(("/support/tickets", "/password/change", "/read", "/appeal")):
+        if not route.endswith(("/support/tickets", "/password/change", "/email/preferences", "/email/resend", "/read", "/appeal")):
             from app.services.rental_safety import ensure_active
             await ensure_active(db, user.id)
     return user

@@ -44,7 +44,7 @@ async def _authenticate(token: str | None) -> User | None:
     factory = get_session_factory()
     async with factory() as db:
         user = await db.get(User, user_id)
-        if not user or user.account_status != "active":
+        if not user or user.account_status != "active" or decode_access_token(token).get("ver", 0) != user.auth_version:
             return None
         db.expunge(user)
         return user
@@ -63,7 +63,7 @@ async def live_updates_socket(websocket: WebSocket, token: str | None) -> None:
     if not accepted:
         await websocket.close(code=1008)
         return
-    heartbeat = asyncio.create_task(_heartbeat(websocket))
+    heartbeat = asyncio.create_task(_heartbeat(websocket, token))
     try:
         await websocket.send_json({"type": "connected", "payload": {"user_id": user.id}})
         while True:
@@ -95,10 +95,13 @@ def _is_ping(raw: str) -> bool:
     return isinstance(value, dict) and str(value.get("type", "")).lower() == "ping"
 
 
-async def _heartbeat(websocket: WebSocket) -> None:
+async def _heartbeat(websocket: WebSocket, token: str | None) -> None:
     try:
         while True:
             await asyncio.sleep(HEARTBEAT_SECONDS)
+            if await _authenticate(token) is None:
+                await websocket.close(code=4401)
+                return
             await websocket.send_json({"type": "heartbeat"})
     except Exception:
         return

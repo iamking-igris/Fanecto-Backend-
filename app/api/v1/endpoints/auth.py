@@ -1,4 +1,7 @@
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
+from time import monotonic
+import asyncio
+from collections import defaultdict, deque
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user
@@ -11,6 +14,7 @@ from app.schemas.auth import (
     LoginRequest,
     PasswordChangeRequest,
     PasswordChangeResponse,
+    PasswordForgotRequest, PasswordResetRequest, EmailVerifyRequest, EmailPreferencesRequest,
     ProfileUpdate,
     RegisterRequest,
     TokenResponse,
@@ -90,6 +94,85 @@ async def change_password(
     user: User = Depends(get_current_user),
 ) -> PasswordChangeResponse:
     return await auth_service.change_password(db, user, body)
+
+
+# Bounded per-client request limiter complements durable account-level cooldown.
+_reset_requests: dict[str, deque] = defaultdict(deque)
+
+def _allow_request(request: Request, purpose: str) -> bool:
+    key = purpose + ":" + (request.client.host if request.client else "unknown")
+    stamp = monotonic()
+    if len(_reset_requests) >= 4096:
+        for old_key in list(_reset_requests):
+            if not _reset_requests[old_key] or _reset_requests[old_key][-1] < stamp - 60:
+                del _reset_requests[old_key]
+        if len(_reset_requests) >= 4096 and key not in _reset_requests:
+            return False
+    recent = _reset_requests[key]
+    while recent and recent[0] < stamp - 60:
+        recent.popleft()
+    if len(recent) >= 30:
+        return False
+    recent.append(stamp)
+    return True
+
+
+@router.post("/password/forgot")
+async def forgot_password(body: PasswordForgotRequest, request: Request, db: AsyncSession = Depends(get_db)):
+    from app.services.email_delivery import request_reset
+    started = monotonic()
+    if _allow_request(request, "forgot"):
+        await request_reset(db, str(body.email))
+    # No provider round-trip or fast account-specific response.
+    await asyncio.sleep(max(0, 0.2 - (monotonic() - started)))
+    return {"ok": True, "message": "If that account exists, a reset link will be sent."}
+
+
+@router.post("/password/reset")
+async def reset_password(body: PasswordResetRequest, request: Request, db: AsyncSession = Depends(get_db)):
+    from app.services.email_delivery import consume_link
+    if not _allow_request(request, "reset"):
+        from app.core.exceptions import FanectoError
+        raise FanectoError("Try again later.", status_code=429)
+    await consume_link(db, body.token, "reset", body.new_password)
+    return {"ok": True}
+
+
+@router.post("/email/verify")
+async def verify_email(body: EmailVerifyRequest, request: Request, db: AsyncSession = Depends(get_db)):
+    from app.services.email_delivery import consume_link
+    if not _allow_request(request, "verify"):
+        from app.core.exceptions import FanectoError
+        raise FanectoError("Try again later.", status_code=429)
+    await consume_link(db, body.token, "verify")
+    return {"ok": True}
+
+
+@router.post("/email/resend")
+async def resend_verification(db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+    from app.services.email_delivery import issue_link
+    from app.integrations.email.factory import email_ready
+    from app.core.exceptions import FanectoError
+    if not email_ready():
+        raise FanectoError("Email verification is temporarily unavailable.", status_code=503)
+    if not user.email_verified_at:
+        user = await db.get(User, user.id, with_for_update=True, populate_existing=True)
+        if not user.email_verified_at:
+            await issue_link(db, user, "verify")
+    return {"ok": True}
+
+
+@router.get("/email/preferences")
+async def email_preferences(user: User = Depends(get_current_user)):
+    from app.integrations.email.factory import email_ready
+    return {"enabled": user.email_updates, "verified": user.email_verified_at is not None, "available": email_ready()}
+
+
+@router.put("/email/preferences")
+async def update_email_preferences(body: EmailPreferencesRequest, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+    user.email_updates = body.enabled
+    await db.flush()
+    return await email_preferences(user)
 
 
 @router.get("/google")

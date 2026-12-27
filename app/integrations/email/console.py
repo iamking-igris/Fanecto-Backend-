@@ -8,14 +8,11 @@ logger = logging.getLogger(__name__)
 
 
 class ConsoleEmailProvider(EmailProvider):
-    """Logs emails to stdout. Safe default until EMAIL_API_KEY is configured."""
+    """Development-only sink; never expose account links in logs."""
 
     name = "console"
 
     async def send(self, message: EmailMessage) -> None:
         logger.info(
-            "EMAIL to=%s subject=%s body=%s",
-            message.to,
-            message.subject,
-            message.text_body[:200],
+            "Development email discarded (not sent)",
         )
