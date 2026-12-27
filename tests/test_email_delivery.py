@@ -181,7 +181,7 @@ def test_important_announcement_email_audience_and_consent(client, monkeypatch):
     _db_exec("update users set email_updates=0 where id=?", (opted_out["id"],))
     _db_exec("update users set account_status='banned' where id=?", (inactive["id"],))
     path = "/api/v1/admin/announcements"
-    announcement = {"title": "Maintenance <notice>", "message": "We will perform maintenance.\nPlease check updates.", "audience": "agent", "confirmed": True}
+    announcement = {"title": "Maintenance <notice> " + eligible["id"], "message": "We will perform maintenance.\nPlease check updates.", "audience": "agent", "confirmed": True}
     assert client.post(path, headers=_auth(token), json=announcement).json()["email_recipients"] == 0
     assert _rows("select count(*) from email_jobs where category='announcement' and subject=?", (announcement["title"],)) == [(0,)]
     response = client.post(path, headers=_auth(token), json=dict(announcement, send_email=True))
