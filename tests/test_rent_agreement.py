@@ -96,6 +96,9 @@ def test_hold_release_and_revision(client):
 
 
 def test_hosted_verification_webhook_and_replay(client, monkeypatch):
+    from test_email_delivery import _enable, _rows
+    _enable(monkeypatch)
+    monkeypatch.setattr(get_settings(), "email_test_events", True)
     owner, tenant, data = setup(client)
     rid = send(client, owner, data).json()["id"]
     assert decide(client, tenant, rid).status_code == 200
@@ -131,6 +134,7 @@ def test_hosted_verification_webhook_and_replay(client, monkeypatch):
     assert client.post(verify, headers=_headers(tenant)).json()["status"] == "paid"
     assert len(client.get("/api/v1/payments/history", headers=_headers(tenant)).json()) == 1
     assert requests(client, owner)[0]["test"]
+    assert _rows("select subject from email_jobs where user_id=? and category='payment'", (data["to_user_id"],)) == [("Test · Rent payment confirmed",)]
 
 
 def test_custom_rental_periods(client):

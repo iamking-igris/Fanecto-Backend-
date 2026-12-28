@@ -10,7 +10,7 @@ Use the company's verified sending domain and a sending-only API key. Keep all k
 EMAIL_ENABLED=true
 EMAIL_PROVIDER=resend
 EMAIL_API_KEY=<server-side sending key>
-EMAIL_FROM=Fanecto <noreply@your-verified-domain>
+EMAIL_FROM=Fanecto <noreply@fanecto.com>
 FRONTEND_URL=https://fanecto.vercel.app
 EMAIL_TRANSACTIONAL_ENABLED=true
 EMAIL_TEST_EVENTS=false
@@ -31,6 +31,16 @@ Run the usual `alembic upgrade head` before launching the API. The outbox worker
 
 Security mail (reset/verification/password-change and applicable account alerts) is not controlled by the optional activity preference. General activity messages use a minimal subject and a dashboard link, rather than exposing private chat, account information, or financial amounts in email. Already registered users can verify from Settings. Messages are queued in the same transaction as the action, sent with Resend idempotency keys, retried after failure, and discarded after expiry. Earlier notification history is not bulk-emailed.
 
+
+## Branded email events
+
+Every email, including the API Centre diagnostic, uses the shared Fanecto template with the existing public logo at `FRONTEND_URL/brand/icon.jpg`. Keep that asset publicly accessible over HTTPS; clients that block remote images still show the FANECTO wordmark. Plain text versions are included.
+
+- New registrations receive one welcome/verification email; requesting another verification email uses the verification-only subject.
+- Password reset and password-change alerts retain their existing single-use links and security handling.
+- Confirmed rent, inspection and roommate payments have dedicated copy and dashboard actions. Payment amounts and sensitive transaction details stay behind authentication. Mock/test confirmations are suppressed unless `EMAIL_TEST_EVENTS=true`, and labelled when enabled.
+- In Admin → Announcements, select **Also email this important announcement** to queue a copy of the title and message only for the selected active audience with verified addresses and email updates enabled. Routine announcements are in-app only. The displayed email count is a queue count, not proof of inbox delivery.
+- Ordinary chat and support conversation replies are in-app only. Existing workflow and security notices remain active.
 
 ## Troubleshooting
 - Render startup logs report whether the email worker is enabled and which configuration field names need attention. No secret values are logged.

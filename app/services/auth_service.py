@@ -63,7 +63,7 @@ async def register_user(db: AsyncSession, data: RegisterRequest) -> TokenRespons
     db.add(user)
     await db.flush()
     from app.services.email_delivery import issue_link
-    await issue_link(db, user, "verify")
+    await issue_link(db, user, "verify", welcome=True)
     if user.created_at is None:
         await db.refresh(user, attribute_names=["created_at"])
     token = create_access_token(user_id=user.id, role=user.role, extra={"ver": user.auth_version})  # type: ignore[arg-type]

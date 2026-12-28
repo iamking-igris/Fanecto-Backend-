@@ -50,6 +50,8 @@ def test_support_and_mail(client, monkeypatch):
     async def capture(self, url, **kwargs):
         assert url == "https://api.resend.com/emails"
         assert kwargs["json"]["to"] == [actor["email"]]
+        assert "/brand/icon.jpg" in kwargs["json"]["html"]
+        assert "FANECTO" in kwargs["json"]["html"]
         return httpx.Response(202)
 
     monkeypatch.setattr(httpx.AsyncClient, "post", capture)
