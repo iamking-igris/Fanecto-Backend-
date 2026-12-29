@@ -464,7 +464,7 @@ def test_alembic_upgrade_head_on_sqlite(tmp_path):
         payment_cols = {row[1]: row for row in conn.execute("PRAGMA table_info(payments)")}
         assert payment_cols["payer_id"][3] == 0  # nullable
         version = conn.execute("SELECT version_num FROM alembic_version").fetchone()[0]
-        assert version == "e5f7b0c189a2"
+        assert version == "f7a8c1d2e390"
         message_cols = {row[1]: row for row in conn.execute("PRAGMA table_info(messages)")}
         assert message_cols["case_id"][3] == 0
         assert message_cols["case_source"][3] == 0
@@ -473,6 +473,7 @@ def test_alembic_upgrade_head_on_sqlite(tmp_path):
         assert "disputes" in tables
         assert "dispute_events" in tables
         assert "journey_guide_progress" in tables
+        assert {"push_subscriptions", "push_jobs"} <= tables
     finally:
         conn.close()
 

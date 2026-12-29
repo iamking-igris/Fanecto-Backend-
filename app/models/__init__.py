@@ -55,3 +55,5 @@ __all__ = [
 ]
 
 from app.models.email import AccountEmailToken, EmailJob
+
+from app.models.push import PushSubscription, PushJob

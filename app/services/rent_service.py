@@ -383,6 +383,8 @@ async def reminders(db, user_id=None):
                 body=f"{req.property_title} expires on {req.period_end}.",
             ).on_conflict_do_nothing(index_elements=["id"]).returning(Notification.id))
             if inserted:
+                from app.services.push_delivery import enqueue_notification
+                await db.run_sync(lambda session: enqueue_notification(session, uid, "rent", title, link, key))
                 from app.core.config import get_settings
                 from app.services.email_delivery import enqueue
                 cfg = get_settings()
