@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Request, Response
 from time import monotonic
 import asyncio
 from collections import defaultdict, deque
@@ -20,7 +20,8 @@ from app.schemas.auth import (
     TokenResponse,
     UserPublic,
 )
-from app.services import auth_service
+from app.services import auth_service, journey_guide
+from app.services.journey_guide import GuideAdvance, GuideStatus
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -38,6 +39,26 @@ async def login(body: LoginRequest, db: AsyncSession = Depends(get_db)) -> Token
 @router.get("/me", response_model=UserPublic)
 async def me(user: User = Depends(get_current_user)) -> UserPublic:
     return UserPublic.model_validate(user)
+
+
+@router.get("/me/journey-guide", response_model=GuideStatus)
+async def get_journey_guide(
+    response: Response, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user),
+) -> GuideStatus:
+    response.headers["Cache-Control"] = "no-store"
+    return await journey_guide.get_status(db, user)
+
+
+@router.post("/me/journey-guide", response_model=GuideStatus)
+async def advance_journey_guide(
+    body: GuideAdvance, response: Response, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user),
+) -> GuideStatus:
+    result = await journey_guide.advance(db, user, body)
+    # Commit before returning acknowledgement so the client never unlocks the
+    # dashboard on a progress response that subsequently fails to persist.
+    await db.commit()
+    response.headers["Cache-Control"] = "no-store"
+    return result
 
 
 @router.patch("/me", response_model=UserPublic)
