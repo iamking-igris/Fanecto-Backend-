@@ -40,7 +40,7 @@ async def get_current_user(
         ensure_write_allowed(user, request.method)
     if user.role == "landlord" and request and request.method not in ("GET", "HEAD", "OPTIONS"):
         route = request.scope["route"].path
-        if not route.endswith(("/support/tickets", "/password/change", "/email/preferences", "/email/resend", "/read", "/appeal", "/me/journey-guide")):
+        if "/notifications/push/" not in route and not route.endswith(("/support/tickets", "/password/change", "/email/preferences", "/email/resend", "/read", "/appeal", "/me/journey-guide")):
             from app.services.rental_safety import ensure_active
             await ensure_active(db, user.id)
     return user

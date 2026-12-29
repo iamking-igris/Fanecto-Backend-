@@ -49,6 +49,11 @@ class Settings(BaseSettings):
     payment_public_key: str = ""
     payment_webhook_secret: str = ""
 
+    push_enabled: bool = False
+    push_vapid_public_key: str = ""
+    push_vapid_private_key: str = ""
+    push_vapid_subject: str = "mailto:support@fanecto.com"
+
     email_enabled: bool = False
     email_transactional_enabled: bool = True
     email_test_events: bool = False
