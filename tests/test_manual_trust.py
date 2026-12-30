@@ -18,6 +18,35 @@ def upload(client, headers, payload=PDF):
     return slot["object_key"]
 
 
+def test_authenticated_private_evidence_upload_and_queue_filters(client, monkeypatch):
+    from app.api.v1.endpoints import trust as endpoint
+    from app.integrations.storage.base import StorageError
+    token, _ = _register(client, "landlord")
+    h = {**_auth(token), "Content-Type": "application/pdf"}
+    url = ROOT + "/evidence?acknowledged=true&adult_confirmed=true"
+    assert client.post(url, content=PDF, headers={"Content-Type": "application/pdf"}).status_code == 401
+    assert client.post(ROOT + "/evidence", headers=h, content=PDF).status_code == 403
+    assert client.post(url, headers=h, content=b"invalid").status_code == 422
+    assert client.post(url, headers=h, content=PDF + b"x" * endpoint.LIMIT).status_code == 422
+    uploaded = client.post(url, headers=h, content=PDF)
+    assert uploaded.status_code == 200, uploaded.text
+    assert set(uploaded.json()) == {"object_key"}
+    row = submit(client, _auth(token), {"nin_evidence": uploaded.json()["object_key"]})
+    assert row.status_code == 200, row.text
+    ops = admin(client)
+    queue = ROOT + "/admin/queue"
+    assert client.get(queue, headers=h).status_code == 403
+    assert any(x["review"]["id"] == row.json()["id"] for x in client.get(queue + "?role=landlord&scope=identity", headers=ops).json())
+    assert all(x["review"]["scope"] != "identity" for x in client.get(queue + "?scope=property", headers=ops).json())
+    assert all(x["review"]["role"] in ("student", "seeker") for x in client.get(queue + "?role=student", headers=ops).json())
+    store = endpoint.get_storage_provider()
+    async def storage_error(**kwargs):
+        raise StorageError("test-only storage failure")
+    monkeypatch.setattr(store, "put_object_bytes", storage_error)
+    failed = client.post(url, headers=h, content=PDF)
+    assert failed.status_code == 502 and failed.json()["error"]["code"] == "verification_storage_unavailable"
+
+
 def submit(client, headers, docs, **kwargs):
     return client.post(ROOT + "/submissions", headers=headers,
                        json={"acknowledged": True, "adult_confirmed": True, "documents": [{"kind": k, "key": v} for k, v in docs.items()], **kwargs})
