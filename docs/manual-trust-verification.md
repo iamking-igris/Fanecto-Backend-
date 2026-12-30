@@ -7,6 +7,7 @@ Manual review is independent of Dojah and can coexist with a future consent-base
 - **All currently published listings are paused and existing identity/inspector approvals are reset.** Historical paid tenancies, payments, inspection records, badge awards and support records are preserved. Accounts must complete the new role-specific checks; providers can prepare drafts, then publish manually after approval.
 - The payment sandbox no longer overrides agent trust checks.
 - Configure durable private R2 storage before accepting production documents. Local storage is for development only.
+- The verification UI uploads each document to the authenticated Fanecto API (`POST /api/v1/trust/evidence`), which enforces the private-storage and file-size rules, then passes the staged key to the existing submission endpoint. Browser CORS on the private R2 bucket is not needed for this path. Deploy the backend before the updated frontend. If this path fails, check the private bucket name, access permissions and storage configuration (do not expose the bucket publicly).
 - Use synthetic documents in staging. Test pending, rejected, resubmission, approval, revocation, property assignment, paid-case access and storage access from unauthorised accounts.
 
 ## Review handbook
