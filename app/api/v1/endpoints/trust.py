@@ -1,9 +1,10 @@
 """Manual identity and property-authority review. No public evidence URLs."""
 import asyncio
+import base64
 from datetime import datetime, timezone
 import logging
 from typing import Literal
-from fastapi import APIRouter, Depends, Request, Response
+from fastapi import APIRouter, Depends, Query, Request, Response
 from botocore.exceptions import BotoCoreError
 from pydantic import BaseModel, Field
 from sqlalchemy import select
@@ -22,11 +23,13 @@ from app.models.property import Property
 from app.models.trust import TrustReview
 from app.models.user import User
 from app.services import trust
+from app.services import trust_preview
 
 router = APIRouter(prefix="/trust", tags=["trust"])
 LIMIT = 20 * 1024 * 1024
 # Direct document uploads hold bytes in memory; cap simultaneous transfers per worker.
 _upload_slots = asyncio.Semaphore(3)
+_preview_slots = asyncio.Semaphore(1)
 logger = logging.getLogger(__name__)
 
 
@@ -261,6 +264,51 @@ async def document(review_id: str, kind: str, response: Response, db: AsyncSessi
         raise storage_failure() from None
     db.add(AuditLog(actor_id=admin.id, action="trust.document_access", target=row.id))
     return {"url": url}
+
+
+@router.get("/admin/{review_id}/document/{kind}/preview")
+async def document_preview(review_id: str, kind: str, response: Response,
+                           revision: int = Query(ge=1), page: int = Query(default=1, ge=1, le=trust_preview.MAX_PAGES),
+                           db: AsyncSession = Depends(get_db), admin: User = Depends(require_roles("admin"))):
+    """Render a single page for an authenticated reviewer without exposing the source URL."""
+    response.headers["Cache-Control"] = "private, no-store, max-age=0"
+    response.headers["Pragma"] = "no-cache"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    row = await db.get(TrustReview, review_id)
+    item = next((d for d in row.documents if d["kind"] == kind), None) if row else None
+    if not item:
+        raise NotFoundError("Document not found")
+    if row.revision != revision:
+        raise ConflictError("This submission has changed. Refresh the review before opening evidence.")
+    if _preview_slots.locked():
+        raise FanectoError("A document preview is being prepared. Please retry shortly.", code="verification_preview_busy", status_code=429)
+    async with _preview_slots:
+        store = private_storage()
+        try:
+            stat = await store.stat_object(object_key=item["key"], public=False)
+            if not stat:
+                raise NotFoundError("Document is no longer available")
+            if not 0 < stat.size <= LIMIT:
+                raise ValidationAppError("This document is outside the preview size limit.")
+            mime = normalize_content_type(stat.content_type)
+            data = await store.get_object_bytes(object_key=item["key"], public=False, max_bytes=LIMIT)
+            if data is None:
+                raise NotFoundError("Document is no longer available")
+            validate_document(data, mime)
+        except (StorageError, BotoCoreError):
+            raise storage_failure() from None
+        try:
+            pages, jpeg = await trust_preview.render_page(data, mime, page)
+        except trust_preview.PreviewDocumentError:
+            raise ValidationAppError("This page could not be previewed. Request a readable, supported document with no more than 200 pages.") from None
+        except trust_preview.PreviewUnavailable:
+            raise FanectoError("Document preview is temporarily unavailable. Please retry.", code="verification_preview_unavailable", status_code=503) from None
+        await db.refresh(row)
+        if row.revision != revision:
+            raise ConflictError("This submission has changed. Refresh the review before opening evidence.")
+        db.add(AuditLog(actor_id=admin.id, action="trust.document_access", target=row.id))
+        return {"page": page, "pages": pages, "mime": "image/jpeg",
+                "image_base64": base64.b64encode(jpeg).decode("ascii")}
 
 
 @router.post("/admin/{review_id}/decision")
