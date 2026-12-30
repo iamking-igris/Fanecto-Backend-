@@ -103,6 +103,9 @@ def view(req, user, provider=None, payment_status=None, owner_id=None):
 @router.post("/rent-requests", response_model=RentRequestOut, response_model_exclude_none=True)
 async def create_rent_request(body: RentRequestCreate, db: AsyncSession = Depends(get_db),
                               user: User = Depends(require_roles("landlord", "agent"))):
+    from app.services.trust import require_identity, require_property
+    await require_identity(db, user)
+    await require_property(db, body.property_id)
     req = await rentals.create_rent_request(db, user=user, body=body)
     prop = await db.get(Property, req.property_id)
     return view(req, user, owner_id=prop.owner_user_id)
@@ -126,12 +129,23 @@ async def my_rent_requests(response: Response, db: AsyncSession = Depends(get_db
 @router.post("/rent-requests/{request_id}/respond", response_model=RentRequestOut, response_model_exclude_none=True)
 async def respond(request_id: str, body: Decision, db: AsyncSession = Depends(get_db),
                   user: User = Depends(get_current_user)):
+    if body.action == "accept":
+        from app.services.trust import require_identity, require_property
+        req = await db.get(Rent, request_id)
+        if req and req.to_user_id == user.id:
+            await require_identity(db, user)
+            await require_property(db, req.property_id)
     return view(await rentals.respond(db, user, request_id, body.action), user)
 
 
 @router.post("/rent-requests/{request_id}/pay")
 async def pay_rent(request_id: str, db: AsyncSession = Depends(get_db),
                    user: User = Depends(require_roles("student", "seeker"))):
+    from app.services.trust import require_identity, require_property
+    req = await db.get(Rent, request_id)
+    if req and req.to_user_id == user.id and req.status != "paid":
+        await require_identity(db, user)
+        await require_property(db, req.property_id)
     return await rentals.pay_rent_request(db, user=user, request_id=request_id)
 
 

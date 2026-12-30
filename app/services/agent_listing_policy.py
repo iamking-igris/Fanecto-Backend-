@@ -1,10 +1,8 @@
-"""Allow agent listing tests without changing an account's verification status."""
-from app.integrations.payments import rental_checkout
+"""Agent eligibility is no longer overridden by payment test mode."""
 
 
 def agent_listing_test_enabled() -> bool:
-    # mode() already refuses mock and Paystack test checkout in production.
-    return rental_checkout.mode() in ("mock", "paystack_test")
+    return False
 
 
 def can_publish_agent(user) -> bool:

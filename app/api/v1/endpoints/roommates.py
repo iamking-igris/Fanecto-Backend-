@@ -267,6 +267,8 @@ async def connect(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(require_roles("student", "seeker")),
 ):
+    from app.services.trust import require_identity
+    await require_identity(db, user)
     connection = await roommate_service.request_connection(db, user, listing_id)
     result = ConnectionOut.model_validate(connection)
     from app.services.platform_settings import roommate_connection_fee_ngn
@@ -281,6 +283,8 @@ async def pay_connection(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(require_roles("student", "seeker")),
 ):
+    from app.services.trust import require_identity
+    await require_identity(db, user)
     connection, payment = await hosted_collection.roommate_checkout(db, user, connection_id)
     result = ConnectionOut.model_validate(connection)
     result.checkout_url = payment.get("checkout_url")

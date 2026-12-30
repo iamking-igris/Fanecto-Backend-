@@ -1,0 +1,110 @@
+"""Authoritative trust gates shared by marketplace entry points."""
+from sqlalchemy import select, or_, and_, update
+from sqlalchemy.orm import aliased
+from app.core.exceptions import ForbiddenError, NotFoundError
+from app.models.trust import TrustReview
+from app.models.user import User
+from app.models.property import Property
+from app.models.messaging import Conversation, ConversationParticipant
+from app.models.platform import RentPaymentRequest
+from app.models.inspection import Inspection
+
+PROVIDERS = {"landlord", "agent"}
+ROLES = PROVIDERS | {"inspector", "student", "seeker"}
+
+
+async def review_for(db, user, scope="identity"):
+    return await db.scalar(select(TrustReview).where(
+        TrustReview.user_id == user.id, TrustReview.role == user.role, TrustReview.scope == scope))
+
+
+async def approved(db, user, scope="identity"):
+    if not user or user.role not in ROLES or user.account_status != "active":
+        return False
+    review = await review_for(db, user, scope)
+    if not review or review.status != "approved":
+        return False
+    if scope == "identity":
+        return user.verification_status == "verified" and (
+            user.role != "inspector" or (review.training_confirmed and user.inspector_activated))
+    return await approved(db, user)
+
+
+async def require_identity(db, user):
+    if not user or (user.role != "admin" and not await approved(db, user)):
+        raise ForbiddenError("Complete verification in Settings → Trust & verification before continuing.")
+
+
+async def require_property(db, property_id):
+    prop = await db.get(Property, property_id)
+    if not prop or prop.deleted_at:
+        raise NotFoundError("Property unavailable")
+    ids = {uid for uid in (prop.owner_user_id, prop.agent_user_id) if uid}
+    if not ids:
+        raise ForbiddenError("Property authority has not been approved.")
+    for uid in ids:
+        provider = await db.get(User, uid)
+        if not provider or provider.role not in PROVIDERS or not await approved(db, provider, prop.id):
+            raise ForbiddenError("This property is awaiting identity and property authority approval.")
+    return prop
+
+
+async def pause_properties(db, user_id, scope="identity"):
+    conditions = [Property.status == "published", or_(Property.owner_user_id == user_id, Property.agent_user_id == user_id)]
+    if scope != "identity":
+        conditions.append(Property.id == scope)
+    await db.execute(update(Property).where(*conditions).values(status="unpublished"))
+
+
+async def guard_conversation(db, user, conversation_id):
+    """Existing paid cases and support remain usable during a verification hold."""
+    if user.role == "admin":
+        return
+    conv = await db.get(Conversation, conversation_id)
+    if not conv or conv.context == "support":
+        return
+    if conv.inspection_id:
+        job = await db.get(Inspection, conv.inspection_id)
+        if job and job.paid_at:
+            return
+    paid = await db.scalar(select(RentPaymentRequest.id).where(
+        RentPaymentRequest.conversation_id == conversation_id,
+        RentPaymentRequest.status == "paid").limit(1))
+    if paid:
+        return
+    if user.role in PROVIDERS | {"inspector"}:
+        await require_identity(db, user)
+    if conv.property_id and conv.context in {"rental", "inspection"}:
+        await require_property(db, conv.property_id)
+    # An old negotiation thread must not let a pending agent/landlord participate.
+    peers = (await db.scalars(select(User).join(ConversationParticipant,
+        ConversationParticipant.user_id == User.id).where(
+        ConversationParticipant.conversation_id == conversation_id))).all()
+    for peer in peers:
+        if peer.role in PROVIDERS | {"inspector"}:
+            await require_identity(db, peer)
+
+
+def public_property_clause():
+    """Fail closed in catalog even if status is stale or a provider is suspended."""
+    def eligible(column):
+        user, identity, authority = aliased(User), aliased(TrustReview), aliased(TrustReview)
+        return select(user.id).join(identity, and_(
+            identity.user_id == user.id, identity.role == user.role,
+            identity.scope == "identity", identity.status == "approved")).join(authority, and_(
+            authority.user_id == user.id, authority.role == user.role,
+            authority.scope == Property.id, authority.status == "approved")).where(
+                user.id == column, user.role.in_(PROVIDERS),
+                user.account_status == "active", user.verification_status == "verified"
+            ).correlate(Property).exists()
+    return and_(Property.owner_user_id.is_not(None), eligible(Property.owner_user_id),
+                or_(Property.agent_user_id.is_(None), eligible(Property.agent_user_id)))
+
+
+async def paid_tenant(db, user, property_id):
+    if not user:
+        return False
+    return bool(await db.scalar(select(RentPaymentRequest.id).where(
+        RentPaymentRequest.property_id == property_id,
+        RentPaymentRequest.to_user_id == user.id,
+        RentPaymentRequest.status == "paid").limit(1)))

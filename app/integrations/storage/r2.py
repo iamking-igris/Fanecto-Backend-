@@ -203,6 +203,9 @@ class R2StorageProvider(StorageProvider):
         extra = {}
         if public:
             extra["CacheControl"] = "public, max-age=31536000, immutable"
+        elif object_key.startswith("verification_evidence/"):
+            extra["CacheControl"] = "private, no-store"
+            extra["ContentDisposition"] = "attachment"
         try:
             await run_in_threadpool(
                 self._client.put_object,

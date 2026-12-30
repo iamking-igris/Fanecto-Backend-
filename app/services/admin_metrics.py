@@ -360,7 +360,8 @@ async def overview(db: AsyncSession, *, user: User, range_key: str) -> dict:
     profit_now = fees_now - refunded_fees_now
     profit_prev = fees_prev - refunded_fees_prev
 
-    identity_pending = await _count(db, select(func.count()).where(User.verification_status == "pending"))
+    from app.models.trust import TrustReview
+    identity_pending = await _count(db, select(func.count()).where(TrustReview.status == "pending"))
     support_open = await _count(
         db, select(func.count()).where(SupportTicket.status.in_(["submitted", "reviewing"]))
     )
@@ -442,7 +443,7 @@ async def overview(db: AsyncSession, *, user: User, range_key: str) -> dict:
             ),
         },
         "needs_attention": [
-            {"key": "identity_pending", "label": "Identity checks pending", "count": identity_pending, "href": "/admin/verification", "severity": "warning"},
+            {"key": "identity_pending", "label": "Trust checks pending", "count": identity_pending, "href": "/admin/verification", "severity": "warning"},
             {"key": "support_open", "label": "Open support tickets", "count": support_open, "href": "/admin/support", "severity": "info"},
             {"key": "refunds_pending", "label": "Refunds pending", "count": refunds_pending, "href": "/admin/refunds", "severity": "warning"},
             {"key": "payouts_awaiting", "label": "Payouts awaiting approval", "count": payouts_awaiting, "href": "/admin/payouts", "severity": "info"},

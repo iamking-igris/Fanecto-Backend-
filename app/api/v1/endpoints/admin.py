@@ -167,8 +167,9 @@ def controls(kind, item):
             }
         if item.account_status in ("suspended", "restricted", "banned"):
             return {"restore access": ("account_status", "active")}
-    if kind == "identity" and item.verification_status == "pending":
-        return {"reject": ("verification_status", "rejected"), **({"approve": ("verification_status", "verified")} if item.identity_document_object_key else {})}
+    if kind == "identity":
+        # All decisions now use /trust/admin, including manual evidence checks.
+        return {}
     if kind == "reviews":
         return {"restore" if item.hidden else "hide": ("hidden", not item.hidden)}
     if kind == "rooms" and item.status == "active":
@@ -279,7 +280,8 @@ async def diagnose(service: str, db: AsyncSession = Depends(get_db),
     if service == "database":
         result = "Database query passed" if await db.scalar(select(1)) == 1 else "Query failed"
     elif service == "identity":
-        count = await db.scalar(select(func.count(User.id)).where(User.verification_status == "pending"))
+        from app.models.trust import TrustReview
+        count = await db.scalar(select(func.count(TrustReview.id)).where(TrustReview.status == "pending"))
         result = f"Manual review queue readable · {count} pending. No external ID lookup performed."
     elif service == "storage":
         result = "R2 credentials present · configuration only" if all((

@@ -95,6 +95,9 @@ async def set_verification(
     target = await db.get(User, user_id)
     if not target:
         raise NotFoundError("User not found")
+    from app.services.trust import ROLES
+    if target.role in ROLES:
+        raise ForbiddenError("Use the Trust & verification review queue to change verification.")
     target.verification_status = verification_status
     if verification_status == "verified" and target.role == "inspector":
         target.inspector_activated = True
@@ -115,6 +118,9 @@ async def activate_inspector(db: AsyncSession, *, admin: User, user_id: str) -> 
     target = await db.get(User, user_id)
     if not target or target.role != "inspector":
         raise NotFoundError("Inspector not found")
+    from app.services.trust import approved
+    if not await approved(db, target):
+        raise ForbiddenError("Approve identity and confirm training in Trust & verification first.")
     target.inspector_activated = True
     target.verification_status = "verified"
     db.add(AuditLog(actor_id=admin.id, action="inspector.activate", target=user_id))

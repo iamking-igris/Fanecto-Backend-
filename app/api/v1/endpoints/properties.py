@@ -735,9 +735,10 @@ async def list_properties(
         if status is not None:
             q = q.where(Property.status == status)
     else:
+        from app.services.trust import public_property_clause
         q = q.where(
             Property.status == PUBLIC_LISTING_STATUS,
-            Property.deleted_at.is_(None),
+            Property.deleted_at.is_(None), public_property_clause(),
         )
         if authorization:
             try:
@@ -842,13 +843,16 @@ async def get_property(
             viewer = await get_current_user(authorization=authorization, db=db)
         except (UnauthorizedError, ForbiddenError):
             viewer = None
-    if prop.status != PUBLIC_LISTING_STATUS:
+    from app.services.trust import public_property_clause, paid_tenant
+    publicly_approved = prop.status == PUBLIC_LISTING_STATUS and bool(await db.scalar(
+        select(Property.id).where(Property.id == property_id, public_property_clause())))
+    if not publicly_approved:
         # Drafts and unpublished listings are visible to the owner, the
         # listing agent, and an admin. A rented listing is also visible to
         # the student who paid. It still stays out of public search.
         if viewer is None:
             raise NotFoundError("Property not found")
-        if not _can_view_property(prop, viewer) and not await _manages_property(db, prop, viewer):
+        if not _can_view_property(prop, viewer) and not await _manages_property(db, prop, viewer) and not await paid_tenant(db, viewer, prop.id):
             raise NotFoundError("Property not found")
     return await serialize_property(db, prop, viewer=viewer)
 
@@ -979,8 +983,9 @@ async def publish_property(
     user: User = Depends(require_roles("landlord", "agent", "admin")),
 ) -> dict:
     prop = await _property_for_edit(db, property_id, user)
-    if user.role == "agent" and not can_publish_agent(user):
-        raise ForbiddenError("Agent verification is required to publish listings")
+    from app.services.trust import require_identity, require_property
+    await require_identity(db, user)
+    await require_property(db, prop.id)
     # Property verification is separate from account verification.
     if prop.verification_status not in {"verified", "unverified"} and user.role != "admin":
         raise ValidationAppError("Property not eligible for publication")
