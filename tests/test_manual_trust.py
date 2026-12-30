@@ -177,3 +177,60 @@ def test_legacy_endpoint_and_admin_status_cannot_bypass_review(client):
     assert resp.status_code == 403, resp.text
     pid = property_draft(client, h)
     assert client.post(f"/api/v1/properties/{pid}/publish", headers=h).status_code == 403
+
+
+def test_admin_private_document_preview(client):
+    import base64
+    import io
+    import sqlite3
+    import os
+    from PIL import Image
+
+    token, _ = _register(client, "landlord")
+    h = _auth(token)
+    ops = admin(client)
+    first = Image.new("RGB", (160, 200), "white")
+    second = Image.new("RGB", (160, 200), "blue")
+    pdf = io.BytesIO()
+    first.save(pdf, format="PDF", save_all=True, append_images=[second])
+    row = submit(client, h, {"nin_evidence": upload(client, h, pdf.getvalue())}).json()
+    path = ROOT + "/admin/" + row["id"] + "/document/nin_evidence/preview"
+    params = {"revision": row["revision"], "page": 2}
+    assert client.get(path, params=params).status_code == 401
+    assert client.get(path, headers=h, params=params).status_code == 403
+    assert client.get(path.replace("nin_evidence", "unknown"), headers=ops, params=params).status_code == 404
+    assert client.get(path, headers=ops, params={**params, "revision": row["revision"] + 1}).status_code == 409
+    result = client.get(path, headers=ops, params=params)
+    assert result.status_code == 200, result.text[:500]
+    assert "no-store" in result.headers["cache-control"]
+    data = result.json()
+    assert set(data) == {"page", "pages", "mime", "image_base64"}
+    assert (data["page"], data["pages"], data["mime"]) == (2, 2, "image/jpeg")
+    with Image.open(io.BytesIO(base64.b64decode(data["image_base64"]))) as preview:
+        assert preview.format == "JPEG"
+        r, g, b = preview.getpixel((preview.width // 2, preview.height // 2))
+        assert b > 230 and r < 25 and g < 25
+    assert client.get(path, headers=ops, params={**params, "page": 3}).status_code == 422
+    with sqlite3.connect(os.environ["DATABASE_URL"].split("///", 1)[1]) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM audit_logs WHERE target=? AND action='trust.document_access'", (row["id"],)).fetchone()[0] == 1
+    assert decision(client, ops, row).status_code == 200
+    assert client.get(path, headers=ops, params=params).status_code == 409
+
+    token, _ = _register(client, "landlord")
+    h = _auth(token)
+    png = io.BytesIO()
+    first.save(png, format="PNG")
+    uploaded = client.post(ROOT + "/evidence?acknowledged=true&adult_confirmed=true",
+                           headers={**h, "Content-Type": "image/png"}, content=png.getvalue())
+    assert uploaded.status_code == 200, uploaded.text
+    row = submit(client, h, {"nin_evidence": uploaded.json()["object_key"]}).json()
+    path = ROOT + "/admin/" + row["id"] + "/document/nin_evidence/preview"
+    response = client.get(path, headers=ops, params={"revision": row["revision"]})
+    assert response.status_code == 200, response.text[:500]
+    assert response.json()["pages"] == 1
+
+    token, _ = _register(client, "landlord")
+    h = _auth(token)
+    row = submit(client, h, {"nin_evidence": upload(client, h)}).json()
+    path = ROOT + "/admin/" + row["id"] + "/document/nin_evidence/preview"
+    assert client.get(path, headers=ops, params={"revision": row["revision"]}).status_code == 422
