@@ -98,7 +98,9 @@ async def identity_verification(
     user: User = Depends(get_current_user),
 ) -> UserPublic:
     # The old single-document route cannot satisfy the new role-specific policy.
-    from app.services.trust import ROLES
+    from app.services.trust import ROLES, DOCUMENT_EXEMPT_ROLES
+    if user.role in DOCUMENT_EXEMPT_ROLES:
+        raise ConflictError("Identity document review is not required for this account.")
     if user.role in ROLES:
         raise ConflictError("Use Settings → Trust & verification to submit the required evidence.")
     if user.verification_status == "verified":
