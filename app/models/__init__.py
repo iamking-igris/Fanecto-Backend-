@@ -59,3 +59,5 @@ from app.models.email import AccountEmailToken, EmailJob
 from app.models.push import PushSubscription, PushJob
 
 from app.models.trust import TrustReview
+
+from app.models.google_oauth import GoogleOAuthFlow
