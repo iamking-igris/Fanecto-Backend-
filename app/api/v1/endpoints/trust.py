@@ -55,12 +55,12 @@ class Decision(BaseModel):
 
 
 def expected(role, scope, registered):
+    if role not in trust.DOCUMENT_REVIEW_ROLES:
+        raise ForbiddenError("Identity document review is not required for this account.")
     if scope != "identity":
         if role not in trust.PROVIDERS:
             raise ForbiddenError("Only property providers may submit authority evidence")
         return {"ownership_evidence" if role == "landlord" else "authority_evidence"}
-    if role in {"student", "seeker"}:
-        return {"basic_identity"}
     if role == "agent":
         if registered is None:
             raise ValidationAppError("Confirm whether you operate as a registered business")
@@ -96,7 +96,9 @@ async def upload_evidence(request: Request, response: Response, acknowledged: bo
                           adult_confirmed: bool = False, user: User = Depends(get_current_user)):
     """Receive bounded evidence through Fanecto's API, not a browser-to-R2 PUT."""
     response.headers["Cache-Control"] = "private, no-store"
-    if user.role not in trust.ROLES or not acknowledged or not adult_confirmed:
+    if user.role not in trust.DOCUMENT_REVIEW_ROLES:
+        raise ForbiddenError("Identity document review is not required for this account.")
+    if not acknowledged or not adult_confirmed:
         raise ForbiddenError("Complete the verification consent steps or contact support before uploading.")
     store = private_storage()
     policy = policy_for("id_document")
@@ -148,7 +150,8 @@ async def mine(response: Response, db: AsyncSession = Depends(get_db), user: Use
     if user.role in trust.PROVIDERS:
         column = Property.owner_user_id if user.role == "landlord" else Property.agent_user_id
         props = (await db.scalars(select(Property).where(column == user.id, Property.deleted_at.is_(None)))).all()
-    return {"role": user.role, "identity_approved": await trust.approved(db, user),
+    return {"role": user.role, "identity_required": user.role in trust.DOCUMENT_REVIEW_ROLES,
+            "identity_approved": await trust.approved(db, user),
             "reviews": [view(r) for r in reviews],
             "properties": [{"id": p.id, "title": p.title, "status": p.status} for p in props]}
 
@@ -156,7 +159,9 @@ async def mine(response: Response, db: AsyncSession = Depends(get_db), user: Use
 @router.post("/submissions")
 async def submit(body: Submission, response: Response, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
     response.headers["Cache-Control"] = "private, no-store"
-    if user.role not in trust.ROLES or not body.acknowledged:
+    if user.role not in trust.DOCUMENT_REVIEW_ROLES:
+        raise ForbiddenError("Identity document review is not required for this account.")
+    if not body.acknowledged:
         raise ValidationAppError("Acknowledge the verification notice before submitting")
     if not body.adult_confirmed:
         raise ValidationAppError("Contact Help & Support to arrange guardian-assisted verification before uploading documents.")
@@ -236,6 +241,8 @@ async def queue(response: Response, status: str = "pending", offset: int = 0,
              .outerjoin(Property, Property.id == TrustReview.scope))
     if status != "all":
         query = query.where(TrustReview.status == status)
+    if status == "pending":
+        query = query.where(trust.active_review_clause())
     if role == "student":
         query = query.where(TrustReview.role.in_(("student", "seeker")))
     elif role != "all":
@@ -252,6 +259,8 @@ async def document(review_id: str, kind: str, response: Response, db: AsyncSessi
                    admin: User = Depends(require_roles("admin"))):
     response.headers["Cache-Control"] = "private, no-store"
     row = await db.get(TrustReview, review_id)
+    if row and row.role in trust.DOCUMENT_EXEMPT_ROLES:
+        raise ConflictError("Historical student or seeker evidence is no longer available for routine review.")
     item = next((d for d in row.documents if d["kind"] == kind), None) if row else None
     if not item:
         raise NotFoundError("Document not found")
@@ -275,6 +284,8 @@ async def document_preview(review_id: str, kind: str, response: Response,
     response.headers["Pragma"] = "no-cache"
     response.headers["X-Content-Type-Options"] = "nosniff"
     row = await db.get(TrustReview, review_id)
+    if row and row.role in trust.DOCUMENT_EXEMPT_ROLES:
+        raise ConflictError("Historical student or seeker evidence is no longer available for routine review.")
     item = next((d for d in row.documents if d["kind"] == kind), None) if row else None
     if not item:
         raise NotFoundError("Document not found")
@@ -318,6 +329,8 @@ async def decide(review_id: str, body: Decision, response: Response, db: AsyncSe
     row = await db.get(TrustReview, review_id)
     if not row:
         raise NotFoundError("Submission not found")
+    if row.role in trust.DOCUMENT_EXEMPT_ROLES:
+        raise ConflictError("This is a historical review. Student and seeker identity review is no longer required.")
     user = await db.get(User, row.user_id, with_for_update=True)
     await db.refresh(row, with_for_update=True)
     if not user or user.role != row.role or user.id == admin.id:
