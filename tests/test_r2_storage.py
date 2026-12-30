@@ -90,6 +90,22 @@ def _presign(client, token: str, purpose: str, content_type: str) -> dict:
     return resp.json()
 
 
+def test_verification_upload_uses_authenticated_private_bucket_without_presign(client, r2_env, s3):
+    token, user_id = _register(client)
+    pdf = b"%PDF-1.4\nSynthetic evidence\n%%EOF"
+    response = client.post("/api/v1/trust/evidence?acknowledged=true&adult_confirmed=true",
+                           headers={**_headers(token), "Content-Type": "application/pdf"}, content=pdf)
+    assert response.status_code == 200, response.text
+    key = response.json()["object_key"]
+    assert key.startswith(f"id_document/{user_id}/")
+    assert s3.client.generate_presigned_url.call_count == 0
+    assert s3.client.put_object.call_args.kwargs == {
+        "Bucket": "fanecto-private", "Key": key, "Body": pdf,
+        "ContentType": "application/pdf", "CacheControl": "private, no-store",
+        "ContentDisposition": "attachment",
+    }
+
+
 def test_r2_client_uses_account_endpoint_and_sigv4(client, r2_env, s3):
     token, user_id = _register(client)
     data = _presign(client, token, "property_image", "image/jpeg")
