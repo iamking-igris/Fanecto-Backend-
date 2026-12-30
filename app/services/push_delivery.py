@@ -1,4 +1,4 @@
-"""Web Push outbox. No chat text, payment amounts or identity data in payloads."""
+"""Web Push outbox. Only incoming chats have a bounded preview, resolved at delivery."""
 from __future__ import annotations
 
 import asyncio
@@ -11,6 +11,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit, urlencode
 from functools import lru_cache
+from types import SimpleNamespace
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -19,6 +20,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.models.platform import Notification
+from app.models.messaging import Conversation, ConversationParticipant, Message
 from app.models.push import PushJob, PushSubscription
 from app.models.user import User
 
@@ -154,7 +156,7 @@ def queue_new_notifications(session, _flush_context, _instances):
             enqueue_notification(session, row.user_id, row.kind, row.title, row.link, row.id)
 
 
-async def queue_message(db, ids, sender_id, conversation_id):
+async def queue_message(db, ids, sender_id, conversation_id, message_id):
     if not ready():
         return
     # The actual participants are supplied by the server-side message service.
@@ -166,8 +168,65 @@ async def queue_message(db, ids, sender_id, conversation_id):
                 continue
             route = "/messages" if role in {"student", "seeker"} else f"/{role}/messages"
             enqueue(session, user_id, "messages", "New message", "You have a new message on Fanecto.",
-                    route + "?" + urlencode({"c": conversation_id}), "chat-" + conversation_id)
+                    route + "?" + urlencode({"c": conversation_id}), "chat-message-" + message_id)
     await db.run_sync(run)
+
+
+def bounded_preview(value, limit):
+    # Never include control characters or an unbounded preview in a notification.
+    if not isinstance(value, str):
+        return ""
+    text = " ".join("".join(c for c in value if ord(c) >= 32 or c in "\t\r\n").split())
+    return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
+
+
+def chat_message_preview(message):
+    if message.kind == "text":
+        return bounded_preview(message.body, 200) or "New message"
+    if message.kind == "attachment":
+        try:
+            payload = json.loads(message.body)
+            if not isinstance(payload, dict):
+                return "Sent an attachment"
+            caption = bounded_preview(payload.get("body"), 200)
+            if caption:
+                return caption
+            types = [a.get("mime_type", "") for a in payload.get("attachments", []) if isinstance(a, dict)]
+            if any(isinstance(t, str) and t.startswith("audio/") for t in types):
+                return "Sent a voice note"
+            if any(isinstance(t, str) and t.startswith("image/") for t in types):
+                return "Sent a photo"
+        except (ValueError, TypeError):
+            pass
+        return "Sent an attachment"
+    return "New message"
+
+
+async def resolve_chat_job(db, job, recipient):
+    # Old jobs stay generic. New jobs store a message reference, not chat text.
+    if job.category != "messages" or not job.tag.startswith("chat-message-"):
+        return job
+    message_id = job.tag.removeprefix("chat-message-")
+    result = (await db.execute(
+        select(Message, User.display_name)
+        .join(User, User.id == Message.sender_id)
+        .join(Conversation, Conversation.id == Message.conversation_id)
+        .join(ConversationParticipant, ConversationParticipant.conversation_id == Conversation.id)
+        .where(Message.id == message_id, Message.sender_id != recipient.id,
+               ConversationParticipant.user_id == recipient.id, Conversation.restricted.is_(False),
+               Message.kind.in_(("text", "attachment")))
+    )).first()
+    if result is None:
+        return None
+    message, display_name = result
+    route = "/messages" if recipient.role in {"student", "seeker"} else f"/{recipient.role}/messages"
+    return SimpleNamespace(
+        id=job.id, category=job.category,
+        title=bounded_preview(display_name, 120) or "New message",
+        body=chat_message_preview(message),
+        path=route + "?" + urlencode({"c": message.conversation_id}),
+        tag="chat-" + message.conversation_id,
+    )
 
 
 def send_push(row, job) -> int:
@@ -185,15 +244,16 @@ def send_push(row, job) -> int:
             return super().request(method, url, **kwargs)
 
     cfg = get_settings()
+    category = job.category
     payload = json.dumps({"title": job.title, "body": job.body, "path": job.path,
-                          "tag": job.tag, "subscriptionId": row.id})
+                          "tag": job.tag, "subscriptionId": row.id, "category": category}, ensure_ascii=False)
     try:
         with NoRedirectSession() as session:
             response = webpush(
                 subscription_info={"endpoint": row.endpoint, "keys": {"p256dh": row.p256dh, "auth": row.auth}},
                 data=payload, vapid_private_key=Vapid.from_der(cfg.push_vapid_private_key.encode()),
                 vapid_claims={"sub": cfg.push_vapid_subject}, ttl=3600, timeout=8,
-                requests_session=session,
+                requests_session=session, headers={"Urgency": "high"} if category == "messages" else None,
             )
             return response.status_code
     except WebPushException as exc:
@@ -216,7 +276,11 @@ async def deliver_one(db):
         or (job.category != "test" and not getattr(row, job.category, False))):
         job.status = "cancelled"
         return True
-    code = await asyncio.to_thread(send_push, row, job)
+    delivery = await resolve_chat_job(db, job, user)
+    if delivery is None:
+        job.status = "cancelled"
+        return True
+    code = await asyncio.to_thread(send_push, row, delivery)
     job.attempts += 1
     logger.info("Web Push delivery job=%s category=%s attempt=%s provider_status=%s",
                 job.id, job.category, job.attempts, code)

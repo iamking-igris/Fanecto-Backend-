@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
 
 from app.database.base import Base
 from app.models.platform import Notification
+from app.models.messaging import Conversation, ConversationParticipant, Message
 from app.models.push import PushJob, PushSubscription
 from app.models.user import User
 from app.services import push_delivery as push
@@ -101,7 +102,14 @@ async def test_transactional_queue_privacy_preferences_and_retry(monkeypatch):
         db.add(Notification(user_id=alice.id, title="Private account details", body="Secret data", kind="payment", link="/payments"))
         db.add(Notification(user_id=bob.id, title="Announcement", body="Private announcement", kind="announcement"))
         await db.flush()
-        await push.queue_message(db, [alice.id, bob.id], alice.id, "conversation1")
+        conv = Conversation(id="conversation1", context="rental")
+        db.add(conv)
+        await db.flush()
+        msg = Message(conversation_id=conv.id, sender_id=alice.id, kind="text", body="Hello, is the apartment available?")
+        db.add_all([msg, ConversationParticipant(conversation_id=conv.id, user_id=alice.id),
+                    ConversationParticipant(conversation_id=conv.id, user_id=bob.id)])
+        await db.flush()
+        await push.queue_message(db, [alice.id, bob.id], alice.id, conv.id, msg.id)
         await db.commit()
         jobs = list(await db.scalars(select(PushJob)))
         assert len(jobs) == 2
@@ -110,6 +118,12 @@ async def test_transactional_queue_privacy_preferences_and_retry(monkeypatch):
         assert payment.title == "Payment update"
         assert "Secret" not in payment.body
         assert message.title == "New message" and message.path == "/agent/messages?c=conversation1"
+        assert message.body == "You have a new message on Fanecto."
+        assert message.tag == "chat-message-" + msg.id
+        delivery = await push.resolve_chat_job(db, message, bob)
+        assert delivery.title == "A" and delivery.body == "Hello, is the apartment available?"
+        assert delivery.tag == "chat-conversation1" and delivery.path == "/agent/messages?c=conversation1"
+        assert await push.resolve_chat_job(db, message, alice) is None
         db.add(Notification(user_id=alice.id, title="Rollback", body="Rollback", kind="rent"))
         await db.flush()
         await db.rollback()
@@ -144,11 +158,24 @@ def test_send_push_encryption_and_vapid_are_accepted(monkeypatch):
         assert url.startswith("https://fcm.googleapis.com/")
         assert kwargs["allow_redirects"] is False
         assert "Authorization" in kwargs["headers"].keys() or "authorization" in kwargs["headers"].keys()
+        assert kwargs["headers"].get("Urgency") == ("high" if job.category == "messages" else None)
         return fake
     monkeypatch.setattr(requests.Session, "request", request)
     row = SimpleNamespace(endpoint="https://fcm.googleapis.com/fcm/send/example", id="device", **keys())
-    job = SimpleNamespace(title="Fanecto", body="Update", path="/payments", tag="test")
+    job = SimpleNamespace(title="Fanecto", body="Update", path="/payments", tag="test", category="activity")
     assert push.send_push(row, job) == 201
+    job.category = "messages"
+    assert push.send_push(row, job) == 201
+
+
+def test_chat_preview_media_and_bounded_text():
+    import json
+    assert push.chat_message_preview(SimpleNamespace(kind="text", body="hello\nthere")) == "hello there"
+    assert len(push.chat_message_preview(SimpleNamespace(kind="text", body="😀" * 300))) == 200
+    for media, label in [("audio/webm", "Sent a voice note"), ("image/png", "Sent a photo"), ("application/pdf", "Sent an attachment")]:
+        message = SimpleNamespace(kind="attachment", body=json.dumps({"body": "", "attachments": [{"mime_type": media, "name": "private-file"}]}))
+        assert push.chat_message_preview(message) == label
+    assert push.chat_message_preview(SimpleNamespace(kind="attachment", body="malformed")) == "Sent an attachment"
 
 
 @pytest.mark.asyncio
