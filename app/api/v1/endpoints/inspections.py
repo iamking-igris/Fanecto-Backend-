@@ -268,9 +268,16 @@ async def request_inspection(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(require_roles("student", "seeker")),
 ) -> InspectionPublic:
+    from app.services.trust import require_identity, require_property
+    await require_identity(db, user)
+    await require_property(db, body.property_id)
     inspector_id = body.resolved_inspector_id()
     if not inspector_id:
         raise NotFoundError("Inspector not found")
+    inspector = await db.get(User, inspector_id)
+    if not inspector:
+        raise NotFoundError("Inspector not found")
+    await require_identity(db, inspector)
     insp = await inspection_service.start_inspection_inquiry(
         db, user=user, property_id=body.property_id, inspector_id=inspector_id
     )
@@ -283,6 +290,11 @@ async def create_quote(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(require_roles("inspector")),
 ) -> InspectionQuote:
+    from app.services.trust import require_identity, require_property
+    await require_identity(db, user)
+    job = await db.get(Inspection, body.inspection_id)
+    if job:
+        await require_property(db, job.property_id)
     return await inspection_service.create_quote(
         db,
         user=user,
@@ -313,6 +325,15 @@ async def pay_quote(
     user: User = Depends(require_roles("student", "seeker")),
     idempotency_key: str | None = None,
 ) -> dict:
+    from app.services.trust import require_identity, require_property
+    quote = await db.get(InspectionQuote, quote_id)
+    job = await db.get(Inspection, quote.inspection_id) if quote else None
+    if job and job.seeker_id == user.id and not job.paid_at:
+        await require_identity(db, user)
+        await require_property(db, job.property_id)
+        inspector = await db.get(User, job.inspector_id) if job.inspector_id else None
+        if inspector:
+            await require_identity(db, inspector)
     # Idempotency is derived from the quote, never a client-supplied key.
     return await hosted_collection.inspection_checkout(db, user, quote_id)
 
@@ -340,6 +361,11 @@ async def access_decision(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(require_roles("landlord", "agent", "admin")),
 ) -> InspectionPublic:
+    from app.services.trust import require_identity, require_property
+    job = await db.get(Inspection, inspection_id)
+    if user.role in {"landlord", "agent", "inspector"} and job and not job.paid_at:
+        await require_identity(db, user)
+        await require_property(db, job.property_id)
     insp = await inspection_service.decide_access(
         db,
         user=user,
@@ -358,6 +384,11 @@ async def suggest_time(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> InspectionPublic:
+    from app.services.trust import require_identity, require_property
+    job = await db.get(Inspection, inspection_id)
+    if user.role in {"landlord", "agent", "inspector"} and job and not job.paid_at:
+        await require_identity(db, user)
+        await require_property(db, job.property_id)
     suggested_at = inspection_service.parse_suggested_scheduled_at(
         suggested_scheduled_at=body.suggested_scheduled_at,
         suggested_date=body.suggested_date,
@@ -379,6 +410,11 @@ async def accept_time(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> InspectionPublic:
+    from app.services.trust import require_identity, require_property
+    job = await db.get(Inspection, inspection_id)
+    if user.role in {"landlord", "agent", "inspector"} and job and not job.paid_at:
+        await require_identity(db, user)
+        await require_property(db, job.property_id)
     insp = await inspection_service.accept_suggested_time(
         db, user=user, inspection_id=inspection_id
     )

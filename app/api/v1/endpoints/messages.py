@@ -174,6 +174,10 @@ async def open_rental_conversation(
     other listings route to the landlord. Calling it again returns the
     existing conversation.
     """
+    from app.services.trust import require_identity, require_property, PROVIDERS
+    if user.role in PROVIDERS:
+        await require_identity(db, user)
+    await require_property(db, body.property_id.strip())
     conv = await messaging_service.open_rental_conversation(
         db,
         user=user,
@@ -244,6 +248,8 @@ async def post_message(
 ):
     if not await messaging_service.ensure_conversation_access(db, user=user, conversation_id=conversation_id):
         raise ForbiddenError("Not a participant in this conversation")
+    from app.services.trust import guard_conversation
+    await guard_conversation(db, user, conversation_id)
     if not body.attachments:
         msg = await messaging_service.send_message(
             db, user=user, conversation_id=conversation_id, body=body.body, reply_to_id=body.reply_to_id,

@@ -171,6 +171,9 @@ async def open_agreement_chat(db: AsyncSession, user: User, peer_id: str) -> dic
         raise NotFoundError("Agent unavailable")
     if user.role == "agent" and peer.role != "landlord":
         raise NotFoundError("Landlord unavailable")
+    from app.services.trust import require_identity
+    await require_identity(db, user)
+    await require_identity(db, peer)
     participants = select(ConversationParticipant.conversation_id).where(
         ConversationParticipant.user_id == user.id
     )
@@ -513,6 +516,8 @@ async def propose(
 ):
     if user.role not in ("landlord", "agent") or user.account_status != "active":
         raise ForbiddenError("Only landlords and agents can propose a management agreement")
+    from app.services.trust import require_identity
+    await require_identity(db, user)
     prop = await db.get(Property, body.property_id, with_for_update=True)
     if user.role == "landlord":
         if not body.agent_id:
@@ -541,6 +546,8 @@ async def propose(
             raise ForbiddenError("landlord_id does not match this listing")
     if not agent or not can_publish_agent(agent):
         raise ForbiddenError("Agent is not eligible to manage listings")
+    await require_identity(db, agent)
+    await require_identity(db, landlord)
     if body.conversation_id:
         conv = await db.get(Conversation, body.conversation_id)
         if conv is None or conv.context != "agreement":
@@ -617,11 +624,17 @@ async def decide(
     if a.version != body.version:
         raise ConflictError("The terms changed. Refresh and review them.")
     prop = await db.get(Property, a.property_id, with_for_update=True)
+    if body.action in {"accept", "counter"}:
+        from app.services.trust import require_identity
+        await require_identity(db, user)
     if body.action == "end":
         if a.status not in ("pending", "active"):
             raise ConflictError("Agreement already closed")
         if a.status == "active" and prop and prop.agent_user_id == a.agent_id:
             prop.agent_user_id = None
+            from app.models.trust import TrustReview
+            from sqlalchemy import update
+            await db.execute(update(TrustReview).where(TrustReview.user_id == a.agent_id, TrustReview.role == "agent", TrustReview.scope == prop.id).values(status="revoked", reason="Management agreement ended"))
         a.status = "ended"
     elif a.status != "pending" or a.proposer_id == user.id:
         raise ConflictError("Only the recipient may respond to the current proposal")
@@ -649,7 +662,12 @@ async def decide(
             or owner.account_status != "active"
         ):
             raise ConflictError("Listing or agent is no longer eligible")
+        await require_identity(db, agent)
+        await require_identity(db, owner)
         prop.agent_user_id = a.agent_id
+        # A new manager must submit property-specific authorisation.
+        if prop.status == "published":
+            prop.status = "unpublished"
         a.status = "active"
     a.version += 1
     record(db, a, user, body.action)

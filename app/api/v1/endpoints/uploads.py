@@ -216,6 +216,8 @@ async def presign_upload(
     are the same value.
     """
     policy = _require_policy(body.purpose)
+    if policy.purpose == "id_document" and get_settings().is_production and not r2_configured():
+        raise FanectoError("Private verification storage is temporarily unavailable", status_code=503)
     content_type = normalize_content_type(body.content_type)
     if content_type not in policy.content_types:
         raise ValidationAppError(
@@ -326,6 +328,8 @@ async def upload_local_file(
 ):
     """Receive raw upload bytes for a presigned local-storage slot."""
     parsed = _parse_key(key)
+    if parsed.purpose == "id_document" and get_settings().is_production:
+        raise ForbiddenError("Verification documents require private R2 storage")
     _require_owner(parsed, user)
 
     limit = DEFAULT_MAX_BYTES
@@ -409,6 +413,9 @@ async def download_file(
 
     path = object_path(key)
     if path.is_file():
+        if purpose in {"id_document", "verification_evidence"}:
+            return FileResponse(path, media_type=_file_media_type(path.name),
+                                headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
         return FileResponse(path, media_type=_file_media_type(path.name))
 
     settings = get_settings()

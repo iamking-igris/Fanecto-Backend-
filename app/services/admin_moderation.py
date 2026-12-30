@@ -316,6 +316,14 @@ async def patch_user(db: AsyncSession, *, admin: User, user_id: str, updates: di
         if target.role == "admin" and role != "admin":
             _guard_self(admin, target, "demote")
             await _guard_last_admin(db, target, demoting=True)
+        if target.role != role:
+            from app.services.trust import pause_properties
+            from app.models.trust import TrustReview
+            from sqlalchemy import update
+            await pause_properties(db, target.id)
+            await db.execute(update(TrustReview).where(TrustReview.user_id == target.id).values(status="revoked", reason="Account role changed"))
+            target.verification_status = "unverified"
+            target.inspector_activated = False
         target.role = role
     if "display_name" in updates:
         name = str(updates["display_name"] or "").strip()
@@ -340,9 +348,10 @@ async def patch_user(db: AsyncSession, *, admin: User, user_id: str, updates: di
         verification = str(updates["verification_status"]).strip().lower()
         if verification not in ALLOWED_VERIFICATION:
             raise ValidationAppError("Invalid verification_status")
+        from app.services.trust import ROLES
+        if target.role in ROLES and verification != target.verification_status:
+            raise ForbiddenError("Use the Trust & verification review queue to change verification.")
         target.verification_status = verification
-        if verification == "verified" and target.role == "inspector":
-            target.inspector_activated = True
     if "fanecto_verified" in updates:
         target.fanecto_verified = bool(updates["fanecto_verified"])
     db.add(AuditLog(actor_id=admin.id, action="user.update", target=target.id, reason=",".join(sorted(updates))))
@@ -424,6 +433,20 @@ async def hard_delete_user(db: AsyncSession, *, admin: User, user_id: str, confi
 
     summary: dict[str, int] = {}
     uid = target.id
+    # Explicit hard delete must remove current and superseded private evidence.
+    # If object-store deletion fails, retain the DB references so ops can retry.
+    from app.models.trust import TrustReview
+    from app.integrations.storage.factory import get_storage_provider
+    evidence_rows = (await db.scalars(select(TrustReview).where(TrustReview.user_id == uid))).all()
+    keys = set()
+    for review in evidence_rows:
+        docs = [*review.documents, *(d for h in review.history for d in h.get("documents", []))]
+        keys.update(d[k] for d in docs for k in ("key", "source") if d.get(k))
+    if target.identity_document_object_key:
+        keys.add(target.identity_document_object_key)
+    for key in keys:
+        await get_storage_provider().delete_object(object_key=key, public=False)
+    summary["trust_reviews"] = await _count_delete(db, delete(TrustReview).where(TrustReview.user_id == uid))
 
     summary["sessions"] = await _count_delete(db, delete(SessionToken).where(SessionToken.user_id == uid))
     summary["oauth_accounts"] = await _count_delete(db, delete(OAuthAccount).where(OAuthAccount.user_id == uid))

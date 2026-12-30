@@ -97,6 +97,10 @@ async def identity_verification(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> UserPublic:
+    # The old single-document route cannot satisfy the new role-specific policy.
+    from app.services.trust import ROLES
+    if user.role in ROLES:
+        raise ConflictError("Use Settings → Trust & verification to submit the required evidence.")
     if user.verification_status == "verified":
         raise ConflictError("Already verified")
     updates = {} if body is None else body.model_dump(exclude_unset=True)
