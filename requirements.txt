@@ -18,3 +18,4 @@ pytest-asyncio>=0.24.0
 aiosqlite>=0.20.0
 Pillow>=11.0
 pywebpush>=2.5,<3
+pypdfium2==5.13.0
