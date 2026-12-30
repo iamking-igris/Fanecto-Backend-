@@ -37,6 +37,36 @@ def _creator_avatar_url(object_key: str | None) -> str | None:
     return stored_object_url(object_key)
 
 
+async def _ensure_listing_image_variants(images: list[str] | None) -> None:
+    """Best-effort variant generation for roommate photos. Never fails the listing."""
+    if not images:
+        return
+    from urllib.parse import unquote, urlparse
+
+    from app.integrations.storage.purposes import InvalidObjectKey, parse_object_key
+    from app.services.image_variants import ensure_variants_for_key
+
+    for value in images:
+        raw = (value or "").strip()
+        if not raw:
+            continue
+        if "://" in raw:
+            path = unquote(urlparse(raw).path).lstrip("/")
+            if path.startswith("api/v1/files/"):
+                path = path[len("api/v1/files/") :]
+            raw = path
+        try:
+            parsed = parse_object_key(raw)
+        except InvalidObjectKey:
+            continue
+        if parsed.purpose != "roommate_photo":
+            continue
+        try:
+            await ensure_variants_for_key(parsed.key)
+        except Exception:
+            continue
+
+
 def _blank_to_none(value: object) -> object:
     if value is None:
         return None
@@ -206,6 +236,7 @@ async def create_listing(
     user: User = Depends(require_roles("student", "seeker")),
 ):
     listing = await roommate_service.create_listing(db, user=user, **body.model_dump())
+    await _ensure_listing_image_variants(listing.images)
     await _attach_creators(db, [listing])
     return listing
 
@@ -224,6 +255,8 @@ async def update_listing(
         listing_id=listing_id,
         updates=body.model_dump(exclude_unset=True),
     )
+    if "images" in body.model_fields_set:
+        await _ensure_listing_image_variants(listing.images)
     await _attach_creators(db, [listing])
     return listing
 

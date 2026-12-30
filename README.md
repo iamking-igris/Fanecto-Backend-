@@ -66,6 +66,18 @@ The browser asks for a slot, PUTs the bytes straight to storage, then confirms t
 
 `key` and `object_key` are the same. `headers` and `required_headers` are the same. `method` is `PUT`. Public purposes include `public_url`. With R2 that is `{R2_PUBLIC_BASE_URL}/{key}`. In local development it is `{BACKEND_URL}/api/v1/files/{key}`.
 
+After a successful `property_image`, `avatar`, or `roommate_photo` upload, the API also writes compressed WebP variants next to the original: `{uuid}.thumb.webp` (about 480 px wide) and `{uuid}.medium.webp` (about 1280 px wide). Listing image objects expose `thumb_url` and `medium_url`; those fields are null when a variant is missing. Existing `url` values stay the original. A variant failure is logged and does not fail the upload.
+
+Existing images can be filled in with:
+
+```bash
+python scripts/backfill_image_variants.py --dry-run
+python scripts/backfill_image_variants.py --limit 50
+python scripts/backfill_image_variants.py
+```
+
+The backfill is idempotent and skips images that already have both variants. Run it only after `alembic upgrade head` (revision `a3c91e70b4d2`).
+
 The factory uses R2 when `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, both bucket names, and either `R2_ACCOUNT_ID` or `R2_ENDPOINT_URL` are set. Otherwise it keeps local storage under `/tmp/fanecto_storage` (lost on every Render redeploy). `R2_PUBLIC_BASE_URL` is required before a public upload is issued. Set the values in the host environment. Do not commit them.
 
 | Purpose | Bucket | Max | Content types |

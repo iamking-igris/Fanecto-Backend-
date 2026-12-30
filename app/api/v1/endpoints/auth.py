@@ -83,6 +83,10 @@ async def update_me(
         user.service_areas = updates.pop("service_areas") or []
     for field, value in updates.items():
         setattr(user, field, value)
+    if "avatar_object_key" in updates:
+        from app.services.image_variants import apply_variants_to_avatar
+
+        await apply_variants_to_avatar(user)
     await db.flush()
     return UserPublic.model_validate(user)
 

@@ -94,6 +94,8 @@ class PropertyImage(Base):
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
     property_id: Mapped[str] = mapped_column(ForeignKey("properties.id"), index=True)
     object_key: Mapped[str] = mapped_column(String(512), nullable=False)
+    thumb_object_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    medium_object_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
     sort_order: Mapped[int] = mapped_column(Integer, default=0)
     is_cover: Mapped[bool] = mapped_column(default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

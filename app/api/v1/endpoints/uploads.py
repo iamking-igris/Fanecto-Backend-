@@ -29,6 +29,12 @@ from app.integrations.storage.purposes import (
     policy_for,
 )
 from app.models.user import User
+from app.services.image_variants import (
+    DISPLAY_IMAGE_PURPOSES,
+    ensure_variants_for_key,
+    image_variant_urls,
+    remember_avatar_variants,
+)
 
 router = APIRouter(prefix="/uploads", tags=["uploads"])
 files_router = APIRouter(prefix="/files", tags=["files"])
@@ -248,10 +254,33 @@ async def presign_upload(
     }
 
 
+async def _attach_variant_urls(payload: dict, parsed: ParsedObjectKey, db: AsyncSession) -> dict:
+    """Add optional variant URLs. Failures leave them null and never fail upload."""
+    payload["thumb_url"] = None
+    payload["medium_url"] = None
+    if parsed.purpose not in DISPLAY_IMAGE_PURPOSES:
+        return payload
+    try:
+        keys = await ensure_variants_for_key(parsed.key)
+        payload.update(
+            image_variant_urls(
+                thumb_object_key=keys.thumb_object_key,
+                medium_object_key=keys.medium_object_key,
+            )
+        )
+        if parsed.purpose == "avatar":
+            await remember_avatar_variants(db, parsed.owner_id, parsed.key, keys)
+    except Exception:
+        payload["thumb_url"] = None
+        payload["medium_url"] = None
+    return payload
+
+
 @router.post("/complete")
 async def complete_upload(
     body: CompleteRequest,
     user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
 ):
     """Confirm a PUT landed and matches the purpose limits.
 
@@ -269,7 +298,7 @@ async def complete_upload(
     payload = await _access_payload(parsed)
     payload["content_type"] = normalize_content_type(stat.content_type)
     payload["size_bytes"] = stat.size
-    return payload
+    return await _attach_variant_urls(payload, parsed, db)
 
 
 @router.get("/url")
@@ -319,11 +348,26 @@ async def upload_local_file(
     save_local_upload(key, body, content_type or "application/octet-stream")
 
     settings = get_settings()
-    return {
+    payload = {
         "ok": True,
         "object_key": key,
         "url": f"{settings.backend_url}/api/v1/files/{key}",
+        "thumb_url": None,
+        "medium_url": None,
     }
+    if parsed.purpose in DISPLAY_IMAGE_PURPOSES:
+        try:
+            keys = await ensure_variants_for_key(key)
+            payload.update(
+                image_variant_urls(
+                    thumb_object_key=keys.thumb_object_key,
+                    medium_object_key=keys.medium_object_key,
+                )
+            )
+        except Exception:
+            payload["thumb_url"] = None
+            payload["medium_url"] = None
+    return payload
 
 
 def _signature_authorizes(key: str, expires: int | None, signature: str | None) -> bool:

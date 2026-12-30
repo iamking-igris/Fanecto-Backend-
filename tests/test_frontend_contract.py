@@ -835,7 +835,7 @@ def test_profile_and_roommate_migration_keeps_existing_rows(tmp_path):
         ).fetchone()
         assert listing == ("Old room", "active", 10_000, None, None, None)
         version = conn.execute("SELECT version_num FROM alembic_version").fetchone()
-        assert version == ("f7a8c1d2e390",)
+        assert version == ("a3c91e70b4d2",)
         # No completion is backfilled for existing accounts.
         assert conn.execute("SELECT COUNT(*) FROM journey_guide_progress").fetchone() == (0,)
         assert {"service_areas", "agent_availability", "agent_availability_updated_at"} <= user_columns

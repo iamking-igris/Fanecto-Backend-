@@ -60,3 +60,21 @@ class StorageProvider(ABC):
     @abstractmethod
     async def delete_object(self, *, object_key: str, public: bool = False) -> None:
         raise NotImplementedError
+
+    @abstractmethod
+    async def get_object_bytes(
+        self, *, object_key: str, public: bool, max_bytes: int
+    ) -> bytes | None:
+        """Return object bytes, or None when the object is missing."""
+        raise NotImplementedError
+
+    @abstractmethod
+    async def put_object_bytes(
+        self,
+        *,
+        object_key: str,
+        body: bytes,
+        content_type: str,
+        public: bool = False,
+    ) -> None:
+        raise NotImplementedError

@@ -270,9 +270,12 @@ def test_complete_checks_head_and_returns_public_url(client, r2_env, s3):
     assert body["size_bytes"] == 4096
     assert body["content_type"] == "image/jpeg"
     assert body["public_url"] == f"https://cdn.example.test/{data['key']}"
-    head = s3.client.head_object.call_args
-    assert head.kwargs["Bucket"] == "fanecto-public"
-    assert head.kwargs["Key"] == data["key"]
+    headed_keys = [call.kwargs["Key"] for call in s3.client.head_object.call_args_list]
+    assert data["key"] in headed_keys
+    original_head = next(
+        call for call in s3.client.head_object.call_args_list if call.kwargs["Key"] == data["key"]
+    )
+    assert original_head.kwargs["Bucket"] == "fanecto-public"
 
 
 def test_complete_normalizes_content_type_and_rejects_limits(client, r2_env, s3):
