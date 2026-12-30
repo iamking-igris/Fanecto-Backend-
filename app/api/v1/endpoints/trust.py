@@ -1,8 +1,10 @@
 """Manual identity and property-authority review. No public evidence URLs."""
+import asyncio
 from datetime import datetime, timezone
 import logging
 from typing import Literal
-from fastapi import APIRouter, Depends, Response
+from fastapi import APIRouter, Depends, Request, Response
+from botocore.exceptions import BotoCoreError
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -12,8 +14,9 @@ from app.api.v1.endpoints.uploads import _parse_key, _require_owner, _read_stat
 from app.core.exceptions import ConflictError, FanectoError, ForbiddenError, NotFoundError, ValidationAppError
 from app.core.config import get_settings
 from app.database.session import get_db
+from app.integrations.storage.base import StorageError
 from app.integrations.storage.factory import get_storage_provider
-from app.integrations.storage.purposes import make_object_key, normalize_content_type
+from app.integrations.storage.purposes import make_object_key, normalize_content_type, policy_for
 from app.models.platform import AuditLog, Notification
 from app.models.property import Property
 from app.models.trust import TrustReview
@@ -22,6 +25,8 @@ from app.services import trust
 
 router = APIRouter(prefix="/trust", tags=["trust"])
 LIMIT = 20 * 1024 * 1024
+# Direct document uploads hold bytes in memory; cap simultaneous transfers per worker.
+_upload_slots = asyncio.Semaphore(3)
 logger = logging.getLogger(__name__)
 
 
@@ -60,15 +65,65 @@ def expected(role, scope, registered):
     return {"nin_evidence"}
 
 
-async def snapshot(source, destination, mime):
-    store = get_storage_provider()
-    data = await store.get_object_bytes(object_key=source, public=False, max_bytes=LIMIT)
+def validate_document(data, mime):
     if not data or len(data) > LIMIT:
         raise ValidationAppError("Choose a nonempty document of up to 20 MB")
     # Require a plausible supported file signature, not merely the upload header.
     signatures = {"application/pdf": b"%PDF-", "image/jpeg": b"\xff\xd8\xff", "image/png": b"\x89PNG\r\n\x1a\n", "image/webp": b"RIFF"}
     if mime not in signatures or not data.startswith(signatures[mime]) or (mime == "image/webp" and data[8:12] != b"WEBP"):
         raise ValidationAppError("Choose a valid PDF, JPEG, PNG or WebP document")
+
+
+def private_storage():
+    settings = get_settings()
+    store = get_storage_provider()
+    if settings.is_production and (store.name != "r2" or
+            settings.r2_bucket_name.strip() == settings.r2_public_bucket_name.strip()):
+        raise FanectoError("Private verification storage is temporarily unavailable", code="verification_storage_unavailable", status_code=503)
+    return store
+
+
+def storage_failure():
+    return FanectoError("Private verification storage is temporarily unavailable. Please try again.",
+                        code="verification_storage_unavailable", status_code=502)
+
+
+@router.post("/evidence")
+async def upload_evidence(request: Request, response: Response, acknowledged: bool = False,
+                          adult_confirmed: bool = False, user: User = Depends(get_current_user)):
+    """Receive bounded evidence through Fanecto's API, not a browser-to-R2 PUT."""
+    response.headers["Cache-Control"] = "private, no-store"
+    if user.role not in trust.ROLES or not acknowledged or not adult_confirmed:
+        raise ForbiddenError("Complete the verification consent steps or contact support before uploading.")
+    store = private_storage()
+    policy = policy_for("id_document")
+    limit = min(LIMIT, policy.max_bytes)
+    mime = normalize_content_type(request.headers.get("content-type"))
+    if mime not in policy.content_types:
+        raise ValidationAppError("Choose a PDF, JPEG, PNG or WebP document")
+    if _upload_slots.locked():
+        raise FanectoError("Verification uploads are busy. Try again shortly.", code="verification_upload_busy", status_code=429)
+    async with _upload_slots:
+        # Limit the stream even if Content-Length is missing or misleading.
+        data = bytearray()
+        async for chunk in request.stream():
+            if len(data) + len(chunk) > limit:
+                raise ValidationAppError("Document exceeds the upload size limit")
+            data.extend(chunk)
+        validate_document(data, mime)
+        key = make_object_key("id_document", user.id, mime)
+        try:
+            await store.put_object_bytes(object_key=key, body=bytes(data), content_type=mime, public=False)
+        except (StorageError, BotoCoreError):
+            logger.warning("Private evidence upload failed")
+            raise storage_failure() from None
+        return {"object_key": key}
+
+
+async def snapshot(source, destination, mime):
+    store = private_storage()
+    data = await store.get_object_bytes(object_key=source, public=False, max_bytes=LIMIT)
+    validate_document(data, mime)
     # This purpose is intentionally not part of the public upload-policy registry.
     # No browser can request a PUT or overwrite a submitted copy.
     await store.put_object_bytes(object_key=destination, body=data, content_type=mime, public=False)
@@ -102,8 +157,7 @@ async def submit(body: Submission, response: Response, db: AsyncSession = Depend
         raise ValidationAppError("Acknowledge the verification notice before submitting")
     if not body.adult_confirmed:
         raise ValidationAppError("Contact Help & Support to arrange guardian-assisted verification before uploading documents.")
-    if get_settings().is_production and get_storage_provider().name != "r2":
-        raise FanectoError("Private verification storage is temporarily unavailable", status_code=503)
+    store = private_storage()
     await db.refresh(user, with_for_update=True)
     scope = body.property_id or "identity"
     if scope != "identity":
@@ -129,9 +183,15 @@ async def submit(body: Submission, response: Response, db: AsyncSession = Depend
             key = make_object_key("verification_evidence", user.id, mime)
             await snapshot(parsed.key, key, mime)
             docs.append({"kind": evidence.kind, "key": key, "source": parsed.key})
-    except Exception:
+    except Exception as exc:
         for d in docs:
-            await get_storage_provider().delete_object(object_key=d["key"], public=False)
+            try:
+                await store.delete_object(object_key=d["key"], public=False)
+            except Exception:
+                logger.warning("Verification evidence cleanup failed; operations retry required")
+        if isinstance(exc, (StorageError, BotoCoreError)):
+            logger.warning("Private evidence snapshot failed")
+            raise storage_failure() from None
         raise
     row = previous or TrustReview(user_id=user.id, role=user.role, scope=scope, revision=1)
     if previous:
@@ -158,7 +218,7 @@ async def submit(body: Submission, response: Response, db: AsyncSession = Depend
     await db.commit()
     for doc in docs:
         try:
-            await get_storage_provider().delete_object(object_key=doc["source"], public=False)
+            await store.delete_object(object_key=doc["source"], public=False)
         except Exception:
             logger.warning("Verification staging cleanup failed; operations retry required")
     return view(row)
@@ -166,15 +226,22 @@ async def submit(body: Submission, response: Response, db: AsyncSession = Depend
 
 @router.get("/admin/queue")
 async def queue(response: Response, status: str = "pending", offset: int = 0,
+                role: str = "all", scope: Literal["all", "identity", "property"] = "all",
                 db: AsyncSession = Depends(get_db), admin: User = Depends(require_roles("admin"))):
     response.headers["Cache-Control"] = "private, no-store"
-    query = select(TrustReview, User).join(User, User.id == TrustReview.user_id)
+    query = (select(TrustReview, User, Property.title).join(User, User.id == TrustReview.user_id)
+             .outerjoin(Property, Property.id == TrustReview.scope))
     if status != "all":
         query = query.where(TrustReview.status == status)
-    rows = (await db.execute(query.order_by(TrustReview.submitted_at.desc()).offset(max(0, offset)).limit(100))).all()
+    if role == "student":
+        query = query.where(TrustReview.role.in_(("student", "seeker")))
+    elif role != "all":
+        query = query.where(TrustReview.role == role)
+    if scope != "all":
+        query = query.where(TrustReview.scope == "identity" if scope == "identity" else TrustReview.scope != "identity")
+    rows = (await db.execute(query.order_by(TrustReview.submitted_at.desc(), TrustReview.id).offset(max(0, offset)).limit(100))).all()
     return [{"review": view(r), "user_id": u.id, "name": u.display_name, "email": u.email,
-             "property_title": (await db.get(Property, r.scope)).title if r.scope != "identity" and await db.get(Property, r.scope) else None}
-            for r, u in rows]
+             "property_title": title} for r, u, title in rows]
 
 
 @router.get("/admin/{review_id}/document/{kind}")
@@ -185,11 +252,15 @@ async def document(review_id: str, kind: str, response: Response, db: AsyncSessi
     item = next((d for d in row.documents if d["kind"] == kind), None) if row else None
     if not item:
         raise NotFoundError("Document not found")
-    store = get_storage_provider()
-    if not await store.stat_object(object_key=item["key"], public=False):
-        raise NotFoundError("Document is no longer available")
+    store = private_storage()
+    try:
+        if not await store.stat_object(object_key=item["key"], public=False):
+            raise NotFoundError("Document is no longer available")
+        url = await store.create_download_url(object_key=item["key"], expires_in_seconds=120, public=False)
+    except (StorageError, BotoCoreError):
+        raise storage_failure() from None
     db.add(AuditLog(actor_id=admin.id, action="trust.document_access", target=row.id))
-    return {"url": await store.create_download_url(object_key=item["key"], expires_in_seconds=120, public=False)}
+    return {"url": url}
 
 
 @router.post("/admin/{review_id}/decision")
@@ -221,9 +292,13 @@ async def decide(review_id: str, body: Decision, response: Response, db: AsyncSe
             prop = await db.get(Property, row.scope)
             if not prop or prop.deleted_at or (row.role == "landlord" and prop.owner_user_id != user.id) or (row.role == "agent" and prop.agent_user_id != user.id):
                 raise ConflictError("The property assignment has changed")
-        for doc in row.documents:
-            if not await get_storage_provider().stat_object(object_key=doc["key"], public=False):
-                raise ConflictError("Evidence unavailable; request a new submission")
+        store = private_storage()
+        try:
+            for doc in row.documents:
+                if not await store.stat_object(object_key=doc["key"], public=False):
+                    raise ConflictError("Evidence unavailable; request a new submission")
+        except (StorageError, BotoCoreError):
+            raise storage_failure() from None
     row.status = {"approve": "approved", "reject": "rejected", "needs_info": "needs_info", "revoke": "revoked"}[body.action]
     row.revision += 1
     row.reason = body.reason.strip() or None
