@@ -361,7 +361,8 @@ async def overview(db: AsyncSession, *, user: User, range_key: str) -> dict:
     profit_prev = fees_prev - refunded_fees_prev
 
     from app.models.trust import TrustReview
-    identity_pending = await _count(db, select(func.count()).where(TrustReview.status == "pending"))
+    from app.services.trust import active_review_clause
+    identity_pending = await _count(db, select(func.count()).where(TrustReview.status == "pending", active_review_clause()))
     support_open = await _count(
         db, select(func.count()).where(SupportTicket.status.in_(["submitted", "reviewing"]))
     )
