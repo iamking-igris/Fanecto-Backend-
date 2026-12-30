@@ -2,6 +2,8 @@
 from urllib.parse import urlparse
 from test_frontend_contract import _register, _auth, _db_exec
 import uuid
+import json
+import pytest
 
 ROOT = "/api/v1/trust"
 PDF = b"%PDF-1.4\nSynthetic test evidence\n%%EOF"
@@ -138,7 +140,7 @@ def test_landlord_identity_and_property_authority_are_both_required(client):
     assert msg.status_code == 200, msg.text
 
 
-def test_agent_student_inspector_requirements_and_revision(client):
+def test_agent_inspector_requirements_and_revision(client):
     ops = admin(client)
     a, _ = _register(client, "agent")
     h = _auth(a)
@@ -153,19 +155,68 @@ def test_agent_student_inspector_requirements_and_revision(client):
     assert new["revision"] > row["revision"]
     assert decision(client, ops, row).status_code == 409
     assert decision(client, ops, new).status_code == 200
-    s, _ = _register(client, "student")
-    sh = _auth(s)
-    assert submit(client, sh, {"nin_evidence": upload(client, sh)}).status_code == 422
-    assert submit(client, sh, {"basic_identity": key}).status_code == 403
-    student = submit(client, sh, {"basic_identity": upload(client, sh)})
-    assert student.status_code == 200, student.text
-    assert decision(client, ops, student.json()).status_code == 200
     i, _ = _register(client, "inspector")
     ih = _auth(i)
     inspector = submit(client, ih, {"nin_evidence": upload(client, ih)}).json()
     assert decision(client, ops, inspector).status_code == 422
     assert decision(client, ops, inspector, training_confirmed=True).status_code == 200
     assert client.get(ROOT + "/me", headers=ih).json()["identity_approved"] is True
+
+
+@pytest.mark.parametrize("role", ["student", "seeker"])
+def test_exempt_roles_do_not_submit_documents_or_receive_false_approval(client, role):
+    token, user = _register(client, role)
+    h = _auth(token)
+    key = f"id_document/{user['id']}/{uuid.uuid4()}.pdf"
+    assert client.post(ROOT + "/evidence?acknowledged=true&adult_confirmed=true",
+                       headers={**h, "Content-Type": "application/pdf"}, content=PDF).status_code == 403
+    assert client.post("/api/v1/uploads/presign", headers=h,
+                       json={"purpose": "id_document", "content_type": "application/pdf"}).status_code == 403
+    assert client.put("/api/v1/uploads/local/" + key,
+                      headers={**h, "Content-Type": "application/pdf"}, content=PDF).status_code == 403
+    assert client.post("/api/v1/uploads/complete", headers=h,
+                       json={"purpose": "id_document", "key": key}).status_code == 403
+    assert submit(client, h, {"basic_identity": key}).status_code == 403
+    assert client.post("/api/v1/auth/me/identity-verification", headers=h, json={}).status_code == 409
+    profile = client.get(ROOT + "/me", headers=h).json()
+    assert profile["identity_required"] is False
+    assert profile["identity_approved"] is False
+    assert profile["reviews"] == []
+
+
+@pytest.mark.parametrize("role", ["student", "seeker"])
+def test_historical_review_is_preserved_but_no_longer_actionable(client, role):
+    token, user = _register(client, role)
+    rid = str(uuid.uuid4())
+    _db_exec("""INSERT INTO trust_reviews (id,user_id,role,scope,status,documents,history,revision,training_confirmed)
+        VALUES (?,?,?,?,?,?,?,?,?)""", (rid, user["id"], role, "identity", "pending",
+        json.dumps([{"kind":"basic_identity","key":"verification_evidence/synthetic/test.pdf"}]), "[]", 1, False))
+    ops = admin(client)
+    pending = client.get(ROOT + "/admin/queue?role=student&status=pending", headers=ops)
+    assert pending.status_code == 200, pending.text
+    assert all(r["review"]["id"] != rid for r in pending.json())
+    history = client.get(ROOT + "/admin/queue?role=student&status=all", headers=ops)
+    row = next(r["review"] for r in history.json() if r["review"]["id"] == rid)
+    assert row["status"] == "pending"
+    assert decision(client, ops, row).status_code == 409
+    path = ROOT + "/admin/" + rid + "/document/basic_identity"
+    assert client.get(path, headers=ops).status_code == 409
+    assert client.get(path + "/preview", headers=ops, params={"revision": 1}).status_code == 409
+    profile = client.get(ROOT + "/me", headers=_auth(token)).json()
+    assert profile["identity_required"] is False
+    assert profile["identity_approved"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["student", "seeker"])
+async def test_exempt_roles_pass_document_gate_only_when_active(role):
+    from types import SimpleNamespace
+    from app.services.trust import require_identity
+    from app.services.trust import ForbiddenError
+
+    await require_identity(None, SimpleNamespace(role=role, account_status="active"))
+    with pytest.raises(ForbiddenError):
+        await require_identity(None, SimpleNamespace(role=role, account_status="suspended"))
 
 
 def test_legacy_endpoint_and_admin_status_cannot_bypass_review(client):
