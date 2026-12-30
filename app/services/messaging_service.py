@@ -318,7 +318,7 @@ async def open_rental_conversation(
     )
     if greeting_message is not None:
         from app.services.push_delivery import queue_message
-        await queue_message(db, participant_ids, user.id, conv.id)
+        await queue_message(db, participant_ids, user.id, conv.id, greeting_message.id)
         queue_event(
             db,
             participant_ids,
@@ -811,7 +811,7 @@ async def send_message(db: AsyncSession, *, user: User, conversation_id: str, bo
         **live,
     }
     from app.services.push_delivery import queue_message
-    await queue_message(db, participant_ids, user.id, conversation_id)
+    await queue_message(db, participant_ids, user.id, conversation_id, msg.id)
     queue_event(db, participant_ids, "message.created", payload)
     queue_event(
         db,
