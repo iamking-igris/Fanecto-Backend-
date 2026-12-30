@@ -35,6 +35,8 @@ class InspectionPropertySummary(BaseModel):
     area: str
     city: str
     cover_url: str | None = None
+    cover_thumb_url: str | None = None
+    cover_medium_url: str | None = None
     listing_available: bool
 
 

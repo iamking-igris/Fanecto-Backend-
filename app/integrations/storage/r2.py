@@ -160,3 +160,58 @@ class R2StorageProvider(StorageProvider):
         except ClientError as exc:
             logger.warning("R2 delete_object failed: code=%s", _error_code(exc))
             raise StorageError("Object storage request failed") from None
+
+    async def get_object_bytes(
+        self, *, object_key: str, public: bool, max_bytes: int
+    ) -> bytes | None:
+        bucket = self._bucket(public)
+        try:
+            response = await run_in_threadpool(
+                self._client.get_object,
+                Bucket=bucket,
+                Key=object_key,
+            )
+        except ClientError as exc:
+            if _is_missing(exc):
+                return None
+            logger.warning("R2 get_object failed: code=%s", _error_code(exc))
+            raise StorageError("Object storage request failed") from None
+        body = response.get("Body")
+        if body is None:
+            return None
+        try:
+            data = await run_in_threadpool(body.read, max_bytes + 1)
+        finally:
+            close = getattr(body, "close", None)
+            if callable(close):
+                close()
+        if not isinstance(data, (bytes, bytearray)):
+            raise StorageError("Object storage request failed")
+        if len(data) > max_bytes:
+            raise StorageError("Object is larger than the read limit")
+        return bytes(data)
+
+    async def put_object_bytes(
+        self,
+        *,
+        object_key: str,
+        body: bytes,
+        content_type: str,
+        public: bool = False,
+    ) -> None:
+        bucket = self._bucket(public)
+        extra = {}
+        if public:
+            extra["CacheControl"] = "public, max-age=31536000, immutable"
+        try:
+            await run_in_threadpool(
+                self._client.put_object,
+                Bucket=bucket,
+                Key=object_key,
+                Body=body,
+                ContentType=content_type,
+                **extra,
+            )
+        except ClientError as exc:
+            logger.warning("R2 put_object failed: code=%s", _error_code(exc))
+            raise StorageError("Object storage request failed") from None

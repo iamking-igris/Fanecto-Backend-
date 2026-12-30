@@ -57,13 +57,18 @@ async def inspection_public_many(
         select(User.id, User.display_name).where(User.id.in_(user_ids))
     )).all())
     cover_rows = (await db.execute(
-        select(PropertyImage.property_id, PropertyImage.object_key)
+        select(
+            PropertyImage.property_id,
+            PropertyImage.object_key,
+            PropertyImage.thumb_object_key,
+            PropertyImage.medium_object_key,
+        )
         .where(PropertyImage.property_id.in_(property_ids))
         .order_by(PropertyImage.is_cover.desc(), PropertyImage.sort_order, PropertyImage.id)
     )).all()
-    covers: dict[str, str] = {}
-    for property_id, object_key in cover_rows:
-        covers.setdefault(property_id, object_key)
+    covers: dict[str, tuple[str, str | None, str | None]] = {}
+    for property_id, object_key, thumb_object_key, medium_object_key in cover_rows:
+        covers.setdefault(property_id, (object_key, thumb_object_key, medium_object_key))
 
     ranked = select(
         InspectionQuote.id,
@@ -126,9 +131,14 @@ async def inspection_public_many(
         prop = properties.get(insp.property_id)
         if prop:
             cover = covers.get(prop.id)
+            cover_url = stored_object_url(cover[0]) if cover else None
+            cover_thumb_url = stored_object_url(cover[1]) if cover and cover[1] else None
+            cover_medium_url = stored_object_url(cover[2]) if cover and cover[2] else None
             pub.property_summary = InspectionPropertySummary(
                 id=prop.id, title=prop.title, area=prop.area, city=prop.city or prop.state,
-                cover_url=stored_object_url(cover) if cover else None,
+                cover_url=cover_url,
+                cover_thumb_url=cover_thumb_url,
+                cover_medium_url=cover_medium_url,
                 listing_available=prop.status == "published" and prop.deleted_at is None and prop.available_units > 0,
             )
         for key, value in inspection_service.cancellation_fields(insp).items():

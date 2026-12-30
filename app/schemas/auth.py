@@ -16,6 +16,12 @@ def _avatar_url(object_key: str | None) -> str | None:
     return stored_object_url(object_key)
 
 
+def _optional_object_url(object_key: str | None) -> str | None:
+    if not object_key:
+        return None
+    return stored_object_url(object_key)
+
+
 class RegisterRequest(BaseModel):
     email: EmailStr
     password: str = Field(min_length=6, max_length=128)
@@ -113,6 +119,8 @@ class UserPublic(BaseModel):
     area: str | None = None
     city: str | None = None
     avatar_url: str | None = None
+    avatar_thumb_url: str | None = None
+    avatar_medium_url: str | None = None
     inspector_activated: bool = False
     inspector_availability: AvailabilityPublic | None = None
     inspector_fee_min: int | None = None
@@ -144,6 +152,14 @@ class UserPublic(BaseModel):
             payload = dict(data)
             if payload.get("avatar_url") is None:
                 payload["avatar_url"] = _avatar_url(payload.get("avatar_object_key"))
+            if payload.get("avatar_thumb_url") is None:
+                payload["avatar_thumb_url"] = _optional_object_url(
+                    payload.get("avatar_thumb_object_key")
+                )
+            if payload.get("avatar_medium_url") is None:
+                payload["avatar_medium_url"] = _optional_object_url(
+                    payload.get("avatar_medium_object_key")
+                )
             # Recompute from the key when the caller still has it. A public dump
             # has already dropped the key and carries identity_document_on_file.
             if "identity_document_object_key" in payload:
@@ -155,7 +171,12 @@ class UserPublic(BaseModel):
             if "service_areas" not in payload or payload.get("service_areas") is None:
                 payload["service_areas"] = []
             return payload
-        computed = {"avatar_url", "identity_document_on_file"}
+        computed = {
+            "avatar_url",
+            "avatar_thumb_url",
+            "avatar_medium_url",
+            "identity_document_on_file",
+        }
         payload = {
             name: getattr(data, name)
             for name in cls.model_fields
@@ -169,6 +190,12 @@ class UserPublic(BaseModel):
         else:
             payload["service_areas"] = stored_service_areas(data)
         payload["avatar_url"] = _avatar_url(getattr(data, "avatar_object_key", None))
+        payload["avatar_thumb_url"] = _optional_object_url(
+            getattr(data, "avatar_thumb_object_key", None)
+        )
+        payload["avatar_medium_url"] = _optional_object_url(
+            getattr(data, "avatar_medium_object_key", None)
+        )
         document_key = getattr(data, "identity_document_object_key", None)
         payload["identity_document_on_file"] = bool(document_key)
         if hasattr(data, "identity_document_object_key"):

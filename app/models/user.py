@@ -39,6 +39,8 @@ class User(Base):
     identity_document_object_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
     identity_document_label: Mapped[str | None] = mapped_column(String(200), nullable=True)
     avatar_object_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    avatar_thumb_object_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    avatar_medium_object_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
     # Inspector profile (optional)
     inspector_bio: Mapped[str | None] = mapped_column(Text, nullable=True)
     inspector_service_areas: Mapped[str | None] = mapped_column(Text, nullable=True)  # JSON string

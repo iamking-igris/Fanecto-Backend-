@@ -26,8 +26,13 @@ from app.core.exceptions import (
     ValidationAppError,
 )
 from app.database.session import get_db
-from app.integrations.storage.factory import get_storage_provider, stored_object_url
+from app.integrations.storage.factory import get_storage_provider
 from app.integrations.storage.purposes import PUBLIC_PURPOSES
+from app.services.image_variants import (
+    apply_variants_to_property_image,
+    delete_variants_for_key,
+    property_image_payload,
+)
 from app.models.property import Property, PropertyImage, SavedProperty
 from app.models.inspection import Inspection
 from app.models.user import User
@@ -248,6 +253,8 @@ class PropertyUpdate(BaseModel):
 class PropertyImageOut(BaseModel):
     id: str
     url: str
+    thumb_url: str | None = None
+    medium_url: str | None = None
     is_cover: bool
     sort_order: int
 
@@ -524,15 +531,7 @@ async def serialize_property(
             .where(PropertyImage.property_id == prop.id)
             .order_by(PropertyImage.sort_order)
         )
-        images = [
-            {
-                "id": img.id,
-                "url": stored_object_url(img.object_key),
-                "is_cover": img.is_cover,
-                "sort_order": img.sort_order,
-            }
-            for img in images_result.scalars().all()
-        ]
+        images = [property_image_payload(img) for img in images_result.scalars().all()]
     if prop.created_at is None:
         # freshly flushed row: server default not fetched yet
         await db.refresh(prop, attribute_names=["created_at"])
@@ -642,14 +641,7 @@ async def serialize_properties(
             )
         ).all()
         for img in image_rows:
-            images_by_property[img.property_id].append(
-                {
-                    "id": img.id,
-                    "url": stored_object_url(img.object_key),
-                    "is_cover": img.is_cover,
-                    "sort_order": img.sort_order,
-                }
-            )
+            images_by_property[img.property_id].append(property_image_payload(img))
         inspected_rows = (
             await db.execute(
                 select(Inspection.property_id, Inspection.completed_at)
@@ -1195,12 +1187,9 @@ async def attach_property_image(
     )
     db.add(image)
     await db.flush()
-    return {
-        "id": image.id,
-        "url": stored_object_url(body.object_key),
-        "is_cover": image.is_cover,
-        "sort_order": image.sort_order,
-    }
+    await apply_variants_to_property_image(image)
+    await db.flush()
+    return property_image_payload(image)
 
 
 @router.delete("/{property_id}/images/{image_id}")
@@ -1231,6 +1220,7 @@ async def detach_property_image(
             nxt.is_cover = True
             await db.flush()
     await _delete_stored_image(object_key)
+    await delete_variants_for_key(object_key)
     return {"ok": True}
 
 
@@ -1257,12 +1247,7 @@ async def set_cover_image(
     await db.refresh(image)
     image.is_cover = True
     await db.flush()
-    return {
-        "id": image.id,
-        "url": stored_object_url(image.object_key),
-        "is_cover": True,
-        "sort_order": image.sort_order,
-    }
+    return property_image_payload(image)
 
 
 class PropertyImageOrder(BaseModel):
@@ -1294,13 +1279,6 @@ async def reorder_property_images(
     for index, image_id in enumerate(body.image_ids):
         image = current[image_id]
         image.sort_order = index
-        ordered.append(
-            {
-                "id": image.id,
-                "url": stored_object_url(image.object_key),
-                "is_cover": image.is_cover,
-                "sort_order": index,
-            }
-        )
+        ordered.append(property_image_payload(image))
     await db.flush()
     return ordered

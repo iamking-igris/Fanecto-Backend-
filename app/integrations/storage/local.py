@@ -129,3 +129,28 @@ class LocalStorageProvider(StorageProvider):
         meta = _meta_path(object_key)
         if meta.is_file():
             meta.unlink()
+
+    async def get_object_bytes(
+        self, *, object_key: str, public: bool, max_bytes: int
+    ) -> bytes | None:
+        del public
+        path = object_path(object_key)
+        if not path.is_file():
+            return None
+        size = path.stat().st_size
+        if size > max_bytes:
+            from app.integrations.storage.base import StorageError
+
+            raise StorageError("Object is larger than the read limit")
+        return path.read_bytes()
+
+    async def put_object_bytes(
+        self,
+        *,
+        object_key: str,
+        body: bytes,
+        content_type: str,
+        public: bool = False,
+    ) -> None:
+        del public
+        save_local_upload(object_key, body, content_type)
