@@ -193,6 +193,20 @@ async def push_test(device_id: str, db: AsyncSession = Depends(get_db), user: Us
     if row.last_test_at and push.aware(row.last_test_at) + timedelta(seconds=60) > stamp:
         raise FanectoError("Wait one minute before sending another test.", code="rate_limited", status_code=429)
     row.last_test_at = stamp
-    push.enqueue_for_device(db, row, "test", "Fanecto notifications are on",
+    job = push.enqueue_for_device(db, row, "test", "Fanecto notifications are on",
                             "Your device is ready to receive Fanecto updates.", "/settings/notifications", "fanecto-test")
-    return {"queued": True}
+    return {"queued": True, "job_id": job.id}
+
+
+@router.get("/push/subscriptions/{device_id}/test/{job_id}")
+async def push_test_status(device_id: str, job_id: str, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+    row = await owned_device(db, user, device_id)
+    if row.auth_version != user.auth_version:
+        raise ConflictError("Enable device notifications again.")
+    job = await db.scalar(select(PushJob).where(
+        PushJob.id == job_id, PushJob.subscription_id == row.id,
+        PushJob.user_id == user.id, PushJob.category == "test",
+    ))
+    if job is None:
+        raise NotFoundError("Test notification not found")
+    return {"status": job.status, "attempts": job.attempts}

@@ -68,7 +68,11 @@ def test_opt_in_permissions_isolation_and_test_cooldown(client, monkeypatch):
     assert client.patch(route, headers=bob, json={"messages": False}).status_code == 404
     assert client.delete(route, headers=bob).status_code == 404
     assert client.patch(route, headers=alice, json={"messages": False, "activity": True, "announcements": False}).json()["messages"] is False
-    assert client.post(route + "/test", headers=alice).json() == {"queued": True}
+    result = client.post(route + "/test", headers=alice).json()
+    assert result["queued"] is True
+    status_route = route + "/test/" + result["job_id"]
+    assert client.get(status_route, headers=alice).json() == {"status": "pending", "attempts": 0}
+    assert client.get(status_route, headers=bob).status_code == 404
     assert client.post(route + "/test", headers=alice).status_code == 429
     assert client.delete(route, headers=alice).json() == {"ok": True}
     assert client.get(PATH + "/config", headers=alice, params={"device_id": device["id"]}).json()["device"] is None
@@ -145,3 +149,38 @@ def test_send_push_encryption_and_vapid_are_accepted(monkeypatch):
     row = SimpleNamespace(endpoint="https://fcm.googleapis.com/fcm/send/example", id="device", **keys())
     job = SimpleNamespace(title="Fanecto", body="Update", path="/payments", tag="test")
     assert push.send_push(row, job) == 201
+
+
+@pytest.mark.asyncio
+async def test_worker_delivers_even_when_reminder_maintenance_fails(monkeypatch):
+    import asyncio
+    from app.database import session
+    from app.services import rent_service
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    delivered = asyncio.Event()
+
+    async def fail_maintenance(db):
+        raise ValueError("invalid legacy rental date")
+
+    async def deliver(db):
+        delivered.set()
+        return False
+
+    monkeypatch.setattr(push, "_schema_ready", False)
+    monkeypatch.setattr(push, "configured", lambda: True)
+    monkeypatch.setattr(session, "get_session_factory", lambda: factory)
+    monkeypatch.setattr(rent_service, "reminders", fail_maintenance)
+    monkeypatch.setattr(push, "deliver_one", deliver)
+    task = asyncio.create_task(push.push_loop())
+    try:
+        await asyncio.wait_for(delivered.wait(), timeout=2)
+        assert push.ready()
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await engine.dispose()

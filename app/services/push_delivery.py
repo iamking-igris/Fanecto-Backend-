@@ -115,9 +115,11 @@ def device_dict(row):
 
 def enqueue_for_device(session, row, category, title, body, path, tag):
     stamp = now()
-    session.add(PushJob(id=str(uuid.uuid4()), subscription_id=row.id, user_id=row.user_id,
+    job = PushJob(id=str(uuid.uuid4()), subscription_id=row.id, user_id=row.user_id,
                         category=category, title=title[:120], body=body[:240], path=safe_path(path),
-                        tag=tag[:100], status="pending", attempts=0, created_at=stamp, next_attempt_at=stamp))
+                        tag=tag[:100], status="pending", attempts=0, created_at=stamp, next_attempt_at=stamp)
+    session.add(job)
+    return job
 
 
 def enqueue(session: Session, user_id: str, category: str, title: str, body: str, path, tag):
@@ -196,8 +198,8 @@ def send_push(row, job) -> int:
             return response.status_code
     except WebPushException as exc:
         return exc.response.status_code if exc.response is not None else 503
-    except Exception:
-        logger.warning("Web Push transport failed")
+    except Exception as exc:
+        logger.warning("Web Push transport failed (%s)", type(exc).__name__)
         return 503
 
 
@@ -216,6 +218,10 @@ async def deliver_one(db):
         return True
     code = await asyncio.to_thread(send_push, row, job)
     job.attempts += 1
+    logger.info("Web Push delivery job=%s category=%s attempt=%s provider_status=%s",
+                job.id, job.category, job.attempts, code)
+    if code >= 300:
+        logger.warning("Web Push provider did not accept job=%s status=%s", job.id, code)
     if 200 <= code < 300:
         job.status = "sent"
     elif code in {404, 410}:
@@ -250,12 +256,18 @@ async def push_loop():
                         await db.execute(select(PushJob.id).limit(1))
                     _schema_ready = True
                 if last_cleanup is None or now() - last_cleanup > timedelta(hours=6):
-                    async with factory() as db:
-                        from app.services.rent_service import reminders
-                        await reminders(db)
-                        await db.execute(delete(PushJob).where(PushJob.created_at < now() - timedelta(days=7)))
-                        await db.commit()
+                    # Maintenance failures must never prevent queued device delivery.
                     last_cleanup = now()
+                    try:
+                        async with factory() as db:
+                            from app.services.rent_service import reminders
+                            await reminders(db)
+                            await db.execute(delete(PushJob).where(PushJob.created_at < now() - timedelta(days=7)))
+                            await db.commit()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.warning("Web Push maintenance failed (%s); delivery continues", type(exc).__name__)
                 async with factory() as db:
                     worked = await deliver_one(db)
                     await db.commit()
