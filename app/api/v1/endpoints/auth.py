@@ -7,7 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps import get_current_user
 from app.core.exceptions import ConflictError, ValidationAppError
 from app.database.session import get_db
-from app.integrations.google.oauth import build_google_auth_start
+from app.services import google_auth
 from app.models.user import User
 from app.schemas.auth import (
     IdentityVerificationRequest,
@@ -207,45 +207,32 @@ async def update_email_preferences(body: EmailPreferencesRequest, db: AsyncSessi
 
 
 @router.get("/google")
-async def google_start() -> dict:
-    start = build_google_auth_start()
-    if not start.configured:
-        return {
-            "configured": False,
-            "message": "GOOGLE_CLIENT_ID not set. Add credentials, then restart.",
-        }
-    return {
-        "configured": True,
-        "authorization_url": start.authorization_url,
-        "state": start.state,
-        "code_verifier": start.code_verifier,
-        "note": "Store state+verifier server-side in production; do not trust frontend-only storage.",
-    }
+async def legacy_google_start(response: Response):
+    # Older clients used an unsafe, incomplete contract. Never expose PKCE secrets.
+    response.headers["Cache-Control"] = "no-store"
+    return {"configured": False, "message": "Refresh Fanecto to use Google sign-in."}
+
+
+@router.post("/google/start")
+async def google_start(body: google_auth.GoogleStart, request: Request, response: Response, db: AsyncSession = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    if not _allow_request(request, "google_start"):
+        from app.core.exceptions import FanectoError
+        raise FanectoError("Too many sign-in attempts. Try again shortly.", status_code=429)
+    return await google_auth.start(db, body)
 
 
 @router.get("/google/callback")
-async def google_callback(code: str | None = None, state: str | None = None, error: str | None = None) -> dict:
-    """
-    Google OAuth callback placeholder.
-    Store state+code_verifier server-side, then call exchange_google_code.
-    Until GOOGLE_CLIENT_* is set, this returns a clear configuration message.
-    """
-    from app.core.config import get_settings
-    settings = get_settings()
-    if error:
-        return {"ok": False, "error": error}
-    if not settings.google_client_id or not settings.google_client_secret:
-        return {
-            "ok": False,
-            "configured": False,
-            "message": "Set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in .env, then restart.",
-        }
-    if not code:
-        return {"ok": False, "message": "Missing authorization code"}
-    return {
-        "ok": False,
-        "configured": True,
-        "message": "Google credentials present. Wire session-backed state/verifier store, then call exchange_google_code and issue Fanecto JWT.",
-        "received_state": state,
-        "code_present": True,
-    }
+async def google_callback(code: str | None = None, state: str | None = None, error: str | None = None,
+                          db: AsyncSession = Depends(get_db)):
+    return await google_auth.callback(db, code, state, error)
+
+
+@router.post("/google/complete")
+async def google_complete(body: google_auth.GoogleComplete, request: Request, response: Response,
+                          db: AsyncSession = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    if not _allow_request(request, "google_complete"):
+        from app.core.exceptions import FanectoError
+        raise FanectoError("Too many sign-in attempts. Try again shortly.", status_code=429)
+    return await google_auth.complete(db, body)
