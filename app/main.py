@@ -3,6 +3,8 @@ from contextlib import asynccontextmanager, suppress
 import logging
 
 from fastapi import FastAPI, WebSocket
+from fastapi.exceptions import RequestValidationError
+from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
@@ -22,6 +24,7 @@ from app.services.email_delivery import email_loop
 from app.services.push_delivery import push_loop
 from app.services.roommate_service import availability_loop
 from app.services.payment_reconciliation import reconciliation_loop
+from app.services.security_monitor import monitor_loop, observe
 import app.models  # noqa: F401
 
 logger = logging.getLogger(__name__)
@@ -41,12 +44,13 @@ async def lifespan(_: FastAPI):
     availability = asyncio.create_task(availability_loop())
     email = asyncio.create_task(email_loop())
     push = asyncio.create_task(push_loop())
+    security = asyncio.create_task(monitor_loop())
     try:
         yield
     finally:
-        for task in (cleanup, oauth_cleanup, reconciliation, availability, email, push):
+        for task in (cleanup, oauth_cleanup, reconciliation, availability, email, push, security):
             task.cancel()
-        for task in (cleanup, oauth_cleanup, reconciliation, availability, email, push):
+        for task in (cleanup, oauth_cleanup, reconciliation, availability, email, push, security):
             with suppress(asyncio.CancelledError):
                 await task
         await engine.dispose()
@@ -67,8 +71,21 @@ def create_app() -> FastAPI:
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=["Retry-After"],
     )
     application.add_exception_handler(FanectoError, fanecto_error_handler)
+
+    @application.exception_handler(RequestValidationError)
+    async def private_auth_validation(request, exc):
+        # Pydantic's default error includes the invalid input, potentially a
+        # password/token. Preserve field messages but never echo submitted auth data.
+        if request.url.path.startswith(settings.api_prefix.rstrip("/") + "/auth/"):
+            return JSONResponse(status_code=422, headers={"Cache-Control": "no-store"}, content={
+                "detail": [{"loc": list(error["loc"]), "type": error["type"],
+                            "msg": "Invalid value"} for error in exc.errors()]
+            })
+        return await request_validation_exception_handler(request, exc)
+
 
     @application.middleware("http")
     async def maintenance_guard(request, call_next):
@@ -104,6 +121,16 @@ def create_app() -> FastAPI:
                 content={"error": {"code": "maintenance", "message": blocked, "details": {}}},
             )
         return await call_next(request)
+
+    @application.middleware("http")
+    async def security_observer(request, call_next):
+        try:
+            response = await call_next(request)
+        except Exception:
+            observe(request.url.path, 500)
+            raise
+        observe(request.url.path, response.status_code)
+        return response
 
     application.include_router(api_router, prefix=settings.api_prefix)
 
