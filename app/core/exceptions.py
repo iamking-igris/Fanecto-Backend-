@@ -50,8 +50,11 @@ class ValidationAppError(FanectoError):
 
 
 async def fanecto_error_handler(_: Request, exc: FanectoError) -> JSONResponse:
+    retry = getattr(exc, "retry_after", None)
+    headers = {"Retry-After": str(retry), "Cache-Control": "no-store"} if exc.status_code == 429 and retry else None
     return JSONResponse(
         status_code=exc.status_code,
+        headers=headers,
         content={
             "error": {
                 "code": exc.code,
