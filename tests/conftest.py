@@ -9,6 +9,7 @@ runs in the app lifespan the first time a TestClient starts.
 """
 
 import os
+from uuid import uuid4
 
 os.environ["DATABASE_URL"] = "sqlite+aiosqlite:///./test_fanecto.db"
 
@@ -21,7 +22,7 @@ from app.main import app
 @pytest.fixture()
 def client():
     """A TestClient with application lifespan (schema creation) active."""
-    with TestClient(app) as test_client:
+    with TestClient(app, client=("test-" + uuid4().hex, 50000)) as test_client:
         yield test_client
 
 
