@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from anyio import CapacityLimiter, to_thread
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -22,6 +23,11 @@ from app.schemas.auth import (
     TokenResponse,
     UserPublic,
 )
+
+# Argon2 work is intentionally bounded per worker and off the async event loop.
+# A dummy hash makes unknown/OAuth-only accounts take the same verification path.
+_PASSWORD_LIMITER = CapacityLimiter(2)
+_DUMMY_HASH = hash_password("fanecto-dummy-verification-only-never-a-user-password")
 
 PUBLIC_REGISTER_ROLES = {
     Role.STUDENT.value,
@@ -50,7 +56,7 @@ async def register_user(db: AsyncSession, data: RegisterRequest) -> TokenRespons
 
     user = User(
         email=data.email.lower(),
-        password_hash=hash_password(data.password),
+        password_hash=await to_thread.run_sync(hash_password, data.password, limiter=_PASSWORD_LIMITER),
         role=role,
         display_name=f"{data.first_name.strip()} {data.last_name.strip()}".strip(),
         first_name=data.first_name.strip(),
@@ -73,7 +79,9 @@ async def register_user(db: AsyncSession, data: RegisterRequest) -> TokenRespons
 async def login_user(db: AsyncSession, data: LoginRequest) -> TokenResponse:
     result = await db.execute(select(User).where(User.email == data.email.lower()))
     user = result.scalar_one_or_none()
-    if not user or not user.password_hash or not verify_password(data.password, user.password_hash):
+    stored_hash = user.password_hash if user and user.password_hash else _DUMMY_HASH
+    valid = await to_thread.run_sync(verify_password, data.password, stored_hash, limiter=_PASSWORD_LIMITER)
+    if not user or not user.password_hash or not valid:
         raise UnauthorizedError("Invalid email or password")
     from app.services.account_status import ensure_can_authenticate
 

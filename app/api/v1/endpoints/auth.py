@@ -1,13 +1,12 @@
 from fastapi import APIRouter, Depends, Request, Response
 from time import monotonic
 import asyncio
-from collections import defaultdict, deque
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user
 from app.core.exceptions import ConflictError, ValidationAppError
 from app.database.session import get_db
-from app.services import google_auth
+from app.services import google_auth, security_monitor
 from app.models.user import User
 from app.schemas.auth import (
     IdentityVerificationRequest,
@@ -27,12 +26,14 @@ router = APIRouter(prefix="/auth", tags=["auth"])
 
 
 @router.post("/register", response_model=TokenResponse)
-async def register(body: RegisterRequest, db: AsyncSession = Depends(get_db)) -> TokenResponse:
+async def register(body: RegisterRequest, request: Request, db: AsyncSession = Depends(get_db)) -> TokenResponse:
+    await security_monitor.reserve(request, "register")
     return await auth_service.register_user(db, body)
 
 
 @router.post("/login", response_model=TokenResponse)
-async def login(body: LoginRequest, db: AsyncSession = Depends(get_db)) -> TokenResponse:
+async def login(body: LoginRequest, request: Request, db: AsyncSession = Depends(get_db)) -> TokenResponse:
+    await security_monitor.reserve(request, "login", str(body.email))
     return await auth_service.login_user(db, body)
 
 
@@ -127,34 +128,11 @@ async def change_password(
     return await auth_service.change_password(db, user, body)
 
 
-# Bounded per-client request limiter complements durable account-level cooldown.
-_reset_requests: dict[str, deque] = defaultdict(deque)
-
-def _allow_request(request: Request, purpose: str) -> bool:
-    key = purpose + ":" + (request.client.host if request.client else "unknown")
-    stamp = monotonic()
-    if len(_reset_requests) >= 4096:
-        for old_key in list(_reset_requests):
-            if not _reset_requests[old_key] or _reset_requests[old_key][-1] < stamp - 60:
-                del _reset_requests[old_key]
-        if len(_reset_requests) >= 4096 and key not in _reset_requests:
-            return False
-    recent = _reset_requests[key]
-    while recent and recent[0] < stamp - 60:
-        recent.popleft()
-    if len(recent) >= 30:
-        return False
-    recent.append(stamp)
-    return True
-
-
 @router.post("/password/forgot")
 async def forgot_password(body: PasswordForgotRequest, request: Request, db: AsyncSession = Depends(get_db)):
     from app.services.email_delivery import request_reset
     started = monotonic()
-    if not _allow_request(request, "forgot"):
-        from app.core.exceptions import FanectoError
-        raise FanectoError("Too many requests. Please try again in a minute.", status_code=429)
+    await security_monitor.reserve(request, "forgot")
     await request_reset(db, str(body.email))
     # No provider round-trip or fast account-specific response.
     await asyncio.sleep(max(0, 0.2 - (monotonic() - started)))
@@ -164,9 +142,7 @@ async def forgot_password(body: PasswordForgotRequest, request: Request, db: Asy
 @router.post("/password/reset")
 async def reset_password(body: PasswordResetRequest, request: Request, db: AsyncSession = Depends(get_db)):
     from app.services.email_delivery import consume_link
-    if not _allow_request(request, "reset"):
-        from app.core.exceptions import FanectoError
-        raise FanectoError("Try again later.", status_code=429)
+    await security_monitor.reserve(request, "reset")
     await consume_link(db, body.token, "reset", body.new_password)
     return {"ok": True}
 
@@ -174,9 +150,7 @@ async def reset_password(body: PasswordResetRequest, request: Request, db: Async
 @router.post("/email/verify")
 async def verify_email(body: EmailVerifyRequest, request: Request, db: AsyncSession = Depends(get_db)):
     from app.services.email_delivery import consume_link
-    if not _allow_request(request, "verify"):
-        from app.core.exceptions import FanectoError
-        raise FanectoError("Try again later.", status_code=429)
+    await security_monitor.reserve(request, "verify")
     await consume_link(db, body.token, "verify")
     return {"ok": True}
 
@@ -218,15 +192,14 @@ async def legacy_google_start(response: Response):
 @router.post("/google/start")
 async def google_start(body: google_auth.GoogleStart, request: Request, response: Response, db: AsyncSession = Depends(get_db)):
     response.headers["Cache-Control"] = "no-store"
-    if not _allow_request(request, "google_start"):
-        from app.core.exceptions import FanectoError
-        raise FanectoError("Too many sign-in attempts. Try again shortly.", status_code=429)
+    await security_monitor.reserve(request, "google_start")
     return await google_auth.start(db, body)
 
 
 @router.get("/google/callback")
-async def google_callback(code: str | None = None, state: str | None = None, error: str | None = None,
+async def google_callback(request: Request, code: str | None = None, state: str | None = None, error: str | None = None,
                           db: AsyncSession = Depends(get_db)):
+    await security_monitor.reserve(request, "google_callback")
     return await google_auth.callback(db, code, state, error)
 
 
@@ -234,7 +207,5 @@ async def google_callback(code: str | None = None, state: str | None = None, err
 async def google_complete(body: google_auth.GoogleComplete, request: Request, response: Response,
                           db: AsyncSession = Depends(get_db)):
     response.headers["Cache-Control"] = "no-store"
-    if not _allow_request(request, "google_complete"):
-        from app.core.exceptions import FanectoError
-        raise FanectoError("Too many sign-in attempts. Try again shortly.", status_code=429)
+    await security_monitor.reserve(request, "google_complete")
     return await google_auth.complete(db, body)
