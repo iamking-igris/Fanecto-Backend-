@@ -10,7 +10,17 @@ from app.models.platform import RentPaymentRequest
 from app.models.inspection import Inspection
 
 PROVIDERS = {"landlord", "agent"}
-ROLES = PROVIDERS | {"inspector", "student", "seeker"}
+DOCUMENT_REVIEW_ROLES = PROVIDERS | {"inspector"}
+DOCUMENT_EXEMPT_ROLES = {"student", "seeker"}
+# Keep known historical roles for legacy submission/admin override guards.
+ROLES = DOCUMENT_REVIEW_ROLES | DOCUMENT_EXEMPT_ROLES
+
+
+def active_review_clause():
+    """Reviews actionable under the current policy, including role changes."""
+    return and_(TrustReview.role.in_(DOCUMENT_REVIEW_ROLES),
+                select(User.id).where(User.id == TrustReview.user_id,
+                    User.role == TrustReview.role).correlate(TrustReview).exists())
 
 
 async def review_for(db, user, scope="identity"):
@@ -31,6 +41,11 @@ async def approved(db, user, scope="identity"):
 
 
 async def require_identity(db, user):
+    # An exemption is not a verified identity or a change to account standing.
+    if user and user.role in DOCUMENT_EXEMPT_ROLES:
+        if user.account_status != "active":
+            raise ForbiddenError("This account is restricted. Contact Help & Support.")
+        return
     if not user or (user.role != "admin" and not await approved(db, user)):
         raise ForbiddenError("Complete verification in Settings → Trust & verification before continuing.")
 

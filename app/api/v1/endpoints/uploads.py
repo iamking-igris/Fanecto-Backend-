@@ -96,6 +96,12 @@ def _parse_key(key: str) -> ParsedObjectKey:
         raise ValidationAppError(str(exc)) from None
 
 
+def _require_document_upload_role(purpose: str, user: User) -> None:
+    from app.services.trust import DOCUMENT_EXEMPT_ROLES
+    if purpose == "id_document" and user.role in DOCUMENT_EXEMPT_ROLES:
+        raise ForbiddenError("Identity document review is not required for this account.")
+
+
 def _require_owner(parsed: ParsedObjectKey, user: User) -> None:
     if parsed.owner_id != user.id:
         raise ForbiddenError("Cannot upload to another user's object key")
@@ -216,6 +222,7 @@ async def presign_upload(
     are the same value.
     """
     policy = _require_policy(body.purpose)
+    _require_document_upload_role(policy.purpose, user)
     if policy.purpose == "id_document" and get_settings().is_production and not r2_configured():
         raise FanectoError("Private verification storage is temporarily unavailable", status_code=503)
     content_type = normalize_content_type(body.content_type)
@@ -296,6 +303,7 @@ async def complete_upload(
     if body.purpose != parsed.purpose:
         raise ValidationAppError("Purpose does not match object key")
     _require_owner(parsed, user)
+    _require_document_upload_role(parsed.purpose, user)
     stat = await _read_stat(parsed)
     payload = await _access_payload(parsed)
     payload["content_type"] = normalize_content_type(stat.content_type)
@@ -331,6 +339,7 @@ async def upload_local_file(
     if parsed.purpose == "id_document" and get_settings().is_production:
         raise ForbiddenError("Verification documents require private R2 storage")
     _require_owner(parsed, user)
+    _require_document_upload_role(parsed.purpose, user)
 
     limit = DEFAULT_MAX_BYTES
     if x_max_bytes is not None:

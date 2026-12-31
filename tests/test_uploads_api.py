@@ -116,7 +116,7 @@ def test_invalid_purpose_upload_rejected(client):
 
 
 def test_private_id_document_access_control(client):
-    owner_token, _ = _register(client, "student")
+    owner_token, _ = _register(client, "landlord")
     other_token, _ = _register(client, "student")
 
     resp = client.post(
@@ -208,7 +208,7 @@ def test_presign_purpose_limits(client, purpose, content_type, max_bytes, public
     ],
 )
 def test_presign_rejects_disallowed_type_or_purpose(client, purpose, content_type):
-    token, _ = _register(client, "student")
+    token, _ = _register(client, "landlord")
     resp = client.post(
         "/api/v1/uploads/presign",
         json={"purpose": purpose, "content_type": content_type},
@@ -285,7 +285,7 @@ def test_local_complete_roundtrip(client):
 
 
 def test_local_complete_rejects_missing_wrong_owner_and_type(client):
-    owner, owner_id = _register(client, "student")
+    owner, owner_id = _register(client, "landlord")
     other, _ = _register(client, "student")
     key = f"id_document/{owner_id}/{uuid.uuid4()}.pdf"
 
@@ -345,7 +345,7 @@ def test_local_complete_rejects_over_purpose_size(client):
 
 
 def test_local_private_url_is_signed_and_authorized(client):
-    owner, owner_id = _register(client, "student")
+    owner, owner_id = _register(client, "landlord")
     other, _ = _register(client, "student")
     key = f"id_document/{owner_id}/{uuid.uuid4()}.pdf"
     body = b"secret-doc-bytes"
@@ -385,7 +385,7 @@ def test_admin_can_read_private_url(client):
     import os
     import sqlite3
 
-    _owner, owner_id = _register(client, "student")
+    _owner, owner_id = _register(client, "landlord")
     admin_token, admin_id = _register(client, "seeker")
     url = os.environ["DATABASE_URL"]
     path = url.split("///", 1)[1]

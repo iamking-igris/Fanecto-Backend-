@@ -140,7 +140,7 @@ def test_r2_client_uses_account_endpoint_and_sigv4(client, r2_env, s3):
 
 
 def test_private_presign_uses_private_bucket(client, r2_env, s3):
-    token, _ = _register(client, "student")
+    token, _ = _register(client, "landlord")
     data = _presign(client, token, "id_document", "application/pdf")
     assert data["public_url"] is None
     assert data["public"] is False

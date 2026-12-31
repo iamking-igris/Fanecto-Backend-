@@ -281,7 +281,8 @@ async def diagnose(service: str, db: AsyncSession = Depends(get_db),
         result = "Database query passed" if await db.scalar(select(1)) == 1 else "Query failed"
     elif service == "identity":
         from app.models.trust import TrustReview
-        count = await db.scalar(select(func.count(TrustReview.id)).where(TrustReview.status == "pending"))
+        from app.services.trust import active_review_clause
+        count = await db.scalar(select(func.count(TrustReview.id)).where(TrustReview.status == "pending", active_review_clause()))
         result = f"Manual review queue readable · {count} pending. No external ID lookup performed."
     elif service == "storage":
         result = "R2 credentials present · configuration only" if all((

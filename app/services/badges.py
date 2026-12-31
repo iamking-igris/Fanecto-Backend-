@@ -132,8 +132,10 @@ async def badge_summary(db: AsyncSession, user: User) -> dict[str, int]:
         from app.services.dispute_service import open_dispute_count
 
         payload["disputes_open"] = await open_dispute_count(db)
+        from app.models.trust import TrustReview
+        from app.services.trust import active_review_clause
         payload["identity_pending"] = int(await db.scalar(
-            select(func.count()).where(User.verification_status == "pending")
+            select(func.count()).where(TrustReview.status == "pending", active_review_clause())
         ) or 0)
         payload["support_open"] = int(await db.scalar(
             select(func.count()).where(SupportTicket.status.in_(("submitted", "reviewing")))
