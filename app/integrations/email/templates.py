@@ -23,6 +23,7 @@ def build_email(*, to: str, subject: str, body: str, category: str,
         "security": ("Account security", "Open Fanecto"),
         "payment": ("Payment confirmation", "View details"),
         "announcement": ("Important announcement", "Open Fanecto"),
+        "contact": ("Contact enquiry", "Open Fanecto"),
         "diagnostic": ("Service check", "Open Fanecto"),
     }.get(category, ("Account update", "View update"))
     heading = "Welcome to Fanecto" if is_welcome else subject
@@ -54,7 +55,10 @@ def build_email(*, to: str, subject: str, body: str, category: str,
     footer_note = (
         'You are receiving this because email updates are enabled on your Fanecto account. '
         f'<a href="{escape(settings_url, quote=True)}" style="color:{BRAND};text-decoration:underline">Manage email preferences</a>.'
-        if optional else "This is an automated email from Fanecto. Please do not reply."
+        if optional else (
+            "This is a response to an enquiry submitted through Fanecto. For further help, use our Contact page."
+            if category == "contact" else "This is an automated email from Fanecto. Please do not reply."
+        )
     )
     logo = escape(site.rstrip("/") + LOGO_PATH, quote=True)
     # The text wordmark remains visible even when a mail client blocks remote images.
@@ -91,5 +95,8 @@ def build_email(*, to: str, subject: str, body: str, category: str,
     if link:
         text += f"\n\n{action}:\n{link}"
     text += "\n\nThe Fanecto team\nFanecto · Student housing made simpler."
-    text += f"\nManage email preferences: {settings_url}" if optional else "\nThis is an automated email. Please do not reply."
+    text += f"\nManage email preferences: {settings_url}" if optional else (
+        "\nFor further help, use our Contact page: " + site.rstrip("/") + "/contact"
+        if category == "contact" else "\nThis is an automated email. Please do not reply."
+    )
     return EmailMessage(to, subject, text, html, idempotency_key)
