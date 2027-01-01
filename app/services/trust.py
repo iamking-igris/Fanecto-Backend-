@@ -1,4 +1,6 @@
 """Authoritative trust gates shared by marketplace entry points."""
+from datetime import datetime, timezone
+
 from sqlalchemy import select, or_, and_, update
 from sqlalchemy.orm import aliased
 from app.core.exceptions import ForbiddenError, NotFoundError
@@ -6,7 +8,7 @@ from app.models.trust import TrustReview
 from app.models.user import User
 from app.models.property import Property
 from app.models.messaging import Conversation, ConversationParticipant
-from app.models.platform import RentPaymentRequest
+from app.models.platform import AuditLog, Notification, RentPaymentRequest
 from app.models.inspection import Inspection
 
 PROVIDERS = {"landlord", "agent"}
@@ -114,6 +116,51 @@ def public_property_clause():
             ).correlate(Property).exists()
     return and_(Property.owner_user_id.is_not(None), eligible(Property.owner_user_id),
                 or_(Property.agent_user_id.is_(None), eligible(Property.agent_user_id)))
+
+
+async def publish_first_approved_drafts(db, *, user, scope, admin_id):
+    """Publish once, when the last required trust review is approved.
+
+    Never reopen a manually unpublished, rented, deleted or previously live
+    listing. Use the same eligibility predicate as the public catalog.
+    """
+    if user.role not in PROVIDERS:
+        return
+    await db.flush()  # make the new review decision visible to the eligibility query
+    conditions = [
+        Property.status == "draft",
+        Property.published_at.is_(None),
+        Property.deleted_at.is_(None),
+        Property.available_units > 0,
+        Property.verification_status.in_(("verified", "unverified")),
+        or_(Property.owner_user_id == user.id, Property.agent_user_id == user.id),
+    ]
+    if scope != "identity":
+        conditions.append(Property.id == scope)
+    candidates = (await db.scalars(
+        select(Property).where(*conditions).order_by(Property.id).with_for_update()
+        .execution_options(populate_existing=True)
+    )).all()
+    from app.services.realtime import queue_event
+
+    for prop in candidates:
+        # Check all current providers after locking the draft, including an
+        # assigned agent. This also handles reviews arriving in either order.
+        eligible = await db.scalar(select(Property.id).where(
+            Property.id == prop.id, public_property_clause()))
+        if not eligible:
+            continue
+        prop.status = "published"
+        prop.published_at = datetime.now(timezone.utc)
+        db.add(AuditLog(actor_id=admin_id, action="property.auto_publish", target=prop.id))
+        audience = {uid for uid in (prop.owner_user_id, prop.agent_user_id) if uid}
+        for uid in audience:
+            db.add(Notification(user_id=uid, title="Your listing is live",
+                                body="Your required checks have been approved and your listing is now visible to students.",
+                                kind="verification", link=f"/properties/{prop.id}"))
+        queue_event(db, audience, "property.updated", {
+            "id": prop.id, "status": prop.status, "action": "published",
+        })
 
 
 async def paid_tenant(db, user, property_id):
