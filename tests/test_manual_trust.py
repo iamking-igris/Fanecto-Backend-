@@ -65,9 +65,9 @@ def admin(client):
     return _auth(token)
 
 
-def property_draft(client, headers):
+def property_draft(client, headers, title="Manual trust test"):
     result = client.post("/api/v1/properties", headers=headers, json={
-        "title": "Manual trust test", "property_type": "studio", "state": "Lagos",
+        "title": title, "property_type": "studio", "state": "Lagos",
         "area": "Example", "rent_amount": 100000, "address_line": "Test address",
         "latitude": 6.4, "longitude": 3.4,
     })
@@ -109,6 +109,10 @@ def test_landlord_identity_and_property_authority_are_both_required(client):
     proof = submit(client, h, {"ownership_evidence": upload(client, h)}, property_id=pid)
     assert proof.status_code == 200, proof.text
     assert decision(client, ops, proof.json()).status_code == 200
+    # The first approval publishes without a second owner action.
+    mine = client.get("/api/v1/properties/mine", headers=h).json()
+    assert next(p for p in mine if p["id"] == pid)["status"] == "published"
+    assert client.get(f"/api/v1/properties/{pid}").status_code == 200
     published = client.post(publish, headers=h)
     assert published.status_code == 200, published.text
     assert published.json()["status"] == "published"
@@ -139,6 +143,45 @@ def test_landlord_identity_and_property_authority_are_both_required(client):
     msg = client.post(f"/api/v1/messages/conversations/{conversation}", headers=h, json={"body": "Hello"})
     assert msg.status_code == 200, msg.text
 
+
+
+def test_auto_publish_waits_for_all_providers_and_preserves_manual_unpublish(client):
+    lt, _ = _register(client, "landlord")
+    at, agent = _register(client, "agent")
+    h, ah, ops = _auth(lt), _auth(at), admin(client)
+    pid = property_draft(client, h)
+    unrelated = property_draft(client, h, title="Unrelated draft")
+    assert unrelated != pid
+    _db_exec("UPDATE properties SET agent_user_id=? WHERE id=?", (agent["id"], pid))
+    def status(property_id):
+        return next(p["status"] for p in client.get("/api/v1/properties/mine", headers=h).json()
+                    if p["id"] == property_id)
+    def approve(headers, kind, **kw):
+        submitted = submit(client, headers, {kind: upload(client, headers)}, **kw)
+        assert submitted.status_code == 200, submitted.text
+        result = decision(client, ops, submitted.json())
+        assert result.status_code == 200, result.text
+        return result.json()
+    # Approval order is intentionally reversed: property authorities first.
+    approve(h, "ownership_evidence", property_id=pid)
+    approve(ah, "authority_evidence", property_id=pid)
+    assert status(pid) == "draft"
+    approve(h, "nin_evidence")
+    assert status(pid) == "draft"
+    assert client.get(f"/api/v1/properties/{pid}").status_code == 404
+    identity = approve(ah, "nin_evidence", business_registered=False)
+    assert status(pid) == "published"
+    assert status(unrelated) == "draft"
+    assert client.get(f"/api/v1/properties/{pid}").status_code == 200
+    assert client.post(f"/api/v1/properties/{pid}/unpublish", headers=h).status_code == 200
+    assert status(pid) == "unpublished"
+    # A subsequent account review must not override the owner's choice.
+    assert decision(client, ops, identity, "revoke", reason="Repeat review").status_code == 200
+    approve(ah, "nin_evidence", business_registered=False)
+    assert status(pid) == "unpublished"
+    assert client.get(f"/api/v1/properties/{pid}").status_code == 404
+    assert client.post(f"/api/v1/properties/{pid}/publish", headers=h).status_code == 200
+    assert status(pid) == "published"
 
 def test_agent_inspector_requirements_and_revision(client):
     ops = admin(client)
