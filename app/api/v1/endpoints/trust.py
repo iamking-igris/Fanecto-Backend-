@@ -372,6 +372,8 @@ async def decide(review_id: str, body: Decision, response: Response, db: AsyncSe
             user.inspector_activated = row.training_confirmed
     if row.status != "approved":
         await trust.pause_properties(db, user.id, row.scope)
+    else:
+        await trust.publish_first_approved_drafts(db, user=user, scope=row.scope, admin_id=admin.id)
     db.add(AuditLog(actor_id=admin.id, action="trust." + body.action, target=row.id))
     db.add(Notification(user_id=user.id, title="Verification update",
                         body="Your verification review has been updated. Open Settings to see the decision.",
