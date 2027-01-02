@@ -35,8 +35,12 @@ class Storage:
     def upload_file(self, path, bucket, key, ExtraArgs):
         assert bucket == backup.BUCKET
         value = Path(path).read_bytes()
-        assert value.startswith(b"age-encryption.org/v1\n")
-        assert b"synthetic plaintext" not in value
+        if key.endswith(".age"):
+            assert value.startswith(b"age-encryption.org/v1\n")
+            assert b"synthetic plaintext" not in value
+        else:
+            assert key.endswith(".dump")
+            assert ExtraArgs["Metadata"]["encryption-mode"] == "r2-managed"
         self.objects[key] = value
         self.metadata[key] = ExtraArgs["Metadata"]
 
@@ -220,3 +224,24 @@ def test_recovery_helper_rejects_live_database():
     result = destination_env(live, ENV["BACKUP_NEON_URL"].replace("ep-demo", "ep-test"))
     assert result["PGHOST"] == "ep-test.neon.tech"
     assert result["PGSSLMODE"] == "verify-full"
+
+
+def test_r2_managed_mode_explicit_and_no_age_dependency(monkeypatch):
+    env = {k: v for k, v in ENV.items() if k != "BACKUP_AGE_RECIPIENT"}
+    assert backup.config_issues(env, LIVE, tools=False)
+    assert backup.config_issues({**env, "BACKUP_ENCRYPTION_MODE": "typo"}, LIVE, tools=False)
+    env["BACKUP_ENCRYPTION_MODE"] = "r2-managed"
+    monkeypatch.setattr(backup.shutil, "which", lambda tool: None if tool == "age" else "/test/" + tool)
+    assert backup.config_issues(env, LIVE) == []
+    def only_pg(label, args, env, timeout):
+        assert label != "Encryption"
+        fake_command(label, args, env, timeout)
+    monkeypatch.setattr(backup, "run_command", only_pg)
+    s3 = Storage()
+    row = record()
+    row.update(backup.export_snapshot(s3, row, env), status="verified")
+    assert row["encryption_mode"] == "r2-managed"
+    assert backup.archive_key(row).endswith(".dump")
+    backup.save_history(s3, [row])
+    with pytest.raises(backup.BackupError, match="private R2 console"):
+        backup.download_link(s3, row["id"])
