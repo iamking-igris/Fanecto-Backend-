@@ -1,6 +1,27 @@
 """Proposal-options edge cases that unblock the landlord Send proposal modal."""
 
-from test_listing_lifecycle import _create, _headers, _publish, _register
+from test_listing_lifecycle import _create, _headers, _register as _legacy_register
+from test_manual_trust import admin, upload, submit, decision
+
+
+def _approve(client, headers, kind, **kwargs):
+    response = submit(client, headers, {kind: upload(client, headers)}, **kwargs)
+    assert response.status_code == 200, response.text
+    result = decision(client, admin(client), response.json())
+    assert result.status_code == 200, result.text
+
+
+def _register(client, role):
+    token, uid = _legacy_register(client, role)
+    _approve(client, _headers(token), "nin_evidence", **({"business_registered": False} if role == "agent" else {}))
+    return token, uid
+
+
+def _publish(client, token, pid):
+    _approve(client, _headers(token), "ownership_evidence", property_id=pid)
+    response = client.post(f"/api/v1/properties/{pid}/publish", headers=_headers(token))
+    assert response.status_code == 200, response.text
+
 
 
 def test_proposal_options_without_preselected_ids_can_propose(client):
@@ -107,6 +128,8 @@ def test_rejected_or_ended_listing_can_be_proposed_again(client):
         headers=_headers(agent),
     )
     assert accepted.status_code == 200, accepted.text
+    assert client.get(f"/api/v1/properties/{pid}").status_code == 200
+    assert next(p for p in client.get("/api/v1/properties/mine", headers=_headers(agent)).json() if p["id"] == pid)["owner_authority_approved"] is True
     ended = client.post(
         f"/api/v1/agreements/{second.json()['id']}/decision",
         json={"action": "end", "version": 2},
@@ -152,3 +175,18 @@ def test_proposal_options_with_only_agent_or_listing(client):
     )
     assert agent_only.status_code == 200, agent_only.text
     assert agent_only.json()["can_propose"] is True
+
+
+def test_handover_waits_for_landlord_property_authority(client):
+    landlord, _ = _register(client, "landlord")
+    agent, agent_id = _register(client, "agent")
+    pid = _create(client, landlord, title="Awaiting authority")["id"]
+    proposal = client.post("/api/v1/agreements", json={"property_id": pid, "agent_id": agent_id}, headers=_headers(landlord))
+    assert proposal.status_code == 201, proposal.text
+    aid = proposal.json()["id"]
+    url = f"/api/v1/agreements/{aid}/decision"
+    assert client.post(url, json={"action": "accept", "version": 1}, headers=_headers(agent)).status_code == 403
+    _publish(client, landlord, pid)
+    accepted = client.post(url, json={"action": "accept", "version": 1}, headers=_headers(agent))
+    assert accepted.status_code == 200, accepted.text
+    assert client.get(f"/api/v1/properties/{pid}").status_code == 200
