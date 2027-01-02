@@ -20,10 +20,32 @@ from app.main import app
 
 
 @pytest.fixture()
-def client():
-    """A TestClient with application lifespan (schema creation) active."""
+def rollout_client():
+    """TestClient with actual production registration defaults."""
     with TestClient(app, client=("test-" + uuid4().hex, 50000)) as test_client:
         yield test_client
+
+
+@pytest.fixture()
+def client(rollout_client):
+    """Existing feature tests exercise seeker accounts with their rollout enabled."""
+    import json
+    import sqlite3
+    from contextlib import closing
+    from app.services.platform_settings import defaults, invalidate_cache
+
+    path = os.environ["DATABASE_URL"].split("///", 1)[1]
+    values = defaults()
+    values["platform"]["seeker_signups_enabled"] = True
+    with closing(sqlite3.connect(path, timeout=10)) as conn:
+        conn.execute(
+            "INSERT INTO platform_settings (id, values_json) VALUES ('default', ?) "
+            "ON CONFLICT(id) DO UPDATE SET values_json=excluded.values_json",
+            (json.dumps(values),),
+        )
+        conn.commit()
+    invalidate_cache()
+    yield rollout_client
 
 
 @pytest.fixture(autouse=True)
