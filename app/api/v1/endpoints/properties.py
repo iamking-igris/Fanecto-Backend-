@@ -278,6 +278,7 @@ class PropertyPublic(BaseModel):
     # Set only when the list was filtered with lat, lng, and radius_km.
     distance_km: float | None = None
     verification_status: str
+    owner_authority_approved: bool | None = None
     description: str | None = None
     address_line: str | None = None
     bedrooms: int | None = None
@@ -550,8 +551,15 @@ async def serialize_property(
             )
         ).first()
         inspected_at = inspected_row[0] if inspected_row else None
+    owner_authority_approved = None
+    if viewer and (viewer.role == "admin" or viewer.id in {prop.owner_user_id, prop.agent_user_id}):
+        from app.models.trust import TrustReview
+        owner_authority_approved = bool(await db.scalar(select(TrustReview.id).join(
+            User, User.id == TrustReview.user_id).where(TrustReview.user_id == prop.owner_user_id,
+            TrustReview.role == User.role, TrustReview.scope == prop.id, TrustReview.status == "approved")))
     return {
         "id": prop.id,
+        "owner_authority_approved": owner_authority_approved,
         "owner_user_id": prop.owner_user_id,
         "agent_user_id": prop.agent_user_id,
         "title": prop.title,
