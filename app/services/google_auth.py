@@ -23,7 +23,7 @@ from app.models.user import OAuthAccount, User
 from app.schemas.auth import UserPublic
 from app.services.account_status import ensure_can_authenticate
 from app.services.auth_service import PUBLIC_REGISTER_ROLES
-from app.services.platform_settings import setting
+from app.services.platform_settings import registration_block
 from app.core.exceptions import ForbiddenError
 
 
@@ -57,8 +57,12 @@ async def start(db: AsyncSession, body: GoogleStart):
         return {"configured": False, "message": "Google sign-in is temporarily unavailable."}
     if body.intent == "register" and body.role not in PUBLIC_REGISTER_ROLES:
         return {"configured": False, "message": "Choose a valid account type."}
-    if body.intent == "register" and not setting("platform.signups_enabled", True):
-        return {"configured": False, "message": "New sign-ups are paused. Existing accounts can still sign in."}
+    if body.intent == "register":
+        blocked = await registration_block(db, body.role)
+        if blocked == "signups_closed":
+            return {"configured": False, "message": "New sign-ups are paused. Existing accounts can still sign in."}
+        if blocked == "role_signups_closed":
+            return {"configured": False, "message": "Apartment seeker registration is not open yet. Existing accounts can still sign in."}
     await db.execute(delete(GoogleOAuthFlow).where(GoogleOAuthFlow.expires_at <= now()))
     flow = oauth.build_google_auth_start()
     db.add(GoogleOAuthFlow(
@@ -153,8 +157,11 @@ async def complete(db: AsyncSession, body: GoogleComplete):
             return await destroy(db, flow, "link_unavailable")
         if flow.intent != "register":
             return await destroy(db, flow, "registration_required")
-        if flow.role not in PUBLIC_REGISTER_ROLES or not setting("platform.signups_enabled", True):
+        if flow.role not in PUBLIC_REGISTER_ROLES:
             return await destroy(db, flow, "signups_closed")
+        blocked = await registration_block(db, flow.role)
+        if blocked:
+            return await destroy(db, flow, blocked)
         # Match the existing signup UI's telephone requirement.
         if body.phone is None:
             return {"status": "profile_required"}

@@ -53,6 +53,7 @@ DEFAULTS: dict[str, Any] = {
         "maintenance_mode": False,
         "maintenance_message": "",
         "signups_enabled": True,
+        "seeker_signups_enabled": False,
         "support_email": "",
         "support_whatsapp": "",
     },
@@ -87,6 +88,7 @@ SCHEMA: list[dict[str, Any]] = [
     {"key": "platform.maintenance_mode", "label": "Maintenance mode", "type": "boolean", "help": "When on, non-admin writes are blocked", "group": "Platform"},
     {"key": "platform.maintenance_message", "label": "Maintenance message", "type": "text", "help": "Shown to users while maintenance mode is on", "group": "Platform"},
     {"key": "platform.signups_enabled", "label": "Signups enabled", "type": "boolean", "help": "When off, new account registration is blocked", "group": "Platform"},
+    {"key": "platform.seeker_signups_enabled", "label": "Apartment seeker registration", "type": "boolean", "help": "When off, hide the apartment seeker account type and pause new registrations for it. Existing accounts can still sign in.", "group": "Platform"},
     {"key": "platform.support_email", "label": "Support email", "type": "text", "help": "Public support email address", "group": "Platform"},
     {"key": "platform.support_whatsapp", "label": "Support WhatsApp", "type": "text", "help": "Public support WhatsApp number", "group": "Platform"},
     {"key": "moderation.auto_hide_review_reports_threshold", "label": "Auto-hide review after reports", "type": "number", "min": 1, "max": 50, "help": "Hide a review once this many reports are filed against it", "group": "Moderation"},
@@ -258,7 +260,7 @@ def validate_patch(patch: dict[str, Any]) -> dict[str, Any]:
 
 
 async def load_settings(db: AsyncSession) -> dict[str, Any]:
-    row = await db.get(PlatformSetting, "default")
+    row = await db.get(PlatformSetting, "default", populate_existing=True)
     if row is None:
         row = PlatformSetting(id="default", values_json=json.dumps(defaults()))
         db.add(row)
@@ -270,6 +272,16 @@ async def load_settings(db: AsyncSession) -> dict[str, Any]:
     values = merge_defaults(stored if isinstance(stored, dict) else {})
     _set_cache(values, updated_at=row.updated_at, updated_by_id=row.updated_by_id)
     return values
+
+
+async def registration_block(db: AsyncSession, role: str | None) -> str | None:
+    """Read the shared setting on each registration, not a worker's stale cache."""
+    values = await load_settings(db)
+    if not get_path(values, "platform.signups_enabled"):
+        return "signups_closed"
+    if role == "seeker" and not get_path(values, "platform.seeker_signups_enabled"):
+        return "role_signups_closed"
+    return None
 
 
 async def ensure_loaded(db: AsyncSession) -> dict[str, Any]:
@@ -375,6 +387,7 @@ def public_config() -> dict[str, Any]:
         "maintenance_mode": bool(get_path(values, "platform.maintenance_mode")),
         "maintenance_message": get_path(values, "platform.maintenance_message") or "",
         "signups_enabled": bool(get_path(values, "platform.signups_enabled")),
+        "seeker_signups_enabled": bool(get_path(values, "platform.seeker_signups_enabled")),
         "platform_fee_pct": float(get_path(values, "fees.platform_fee_pct") or 5.0),
         "support_email": get_path(values, "platform.support_email") or "",
         "support_whatsapp": get_path(values, "platform.support_whatsapp") or "",
