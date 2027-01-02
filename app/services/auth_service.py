@@ -39,12 +39,14 @@ PUBLIC_REGISTER_ROLES = {
 
 
 async def register_user(db: AsyncSession, data: RegisterRequest) -> TokenResponse:
-    from app.services.platform_settings import ensure_loaded, setting
+    from app.services.platform_settings import registration_block
 
-    await ensure_loaded(db)
-    if not setting("platform.signups_enabled", True):
-        raise ForbiddenError("New signups are currently disabled")
     role = data.role.strip().lower()
+    blocked = await registration_block(db, role)
+    if blocked == "signups_closed":
+        raise ForbiddenError("New signups are currently disabled")
+    if blocked == "role_signups_closed":
+        raise ForbiddenError("Apartment seeker registration is not open yet")
     if role not in PUBLIC_REGISTER_ROLES:
         raise ValidationAppError("Invalid role for registration")
     if role == Role.ADMIN.value:
