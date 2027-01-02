@@ -148,11 +148,11 @@ async def mine(response: Response, db: AsyncSession = Depends(get_db), user: Use
         TrustReview.user_id == user.id, TrustReview.role == user.role))).all()
     props = []
     if user.role in trust.PROVIDERS:
-        column = Property.owner_user_id if user.role == "landlord" else Property.agent_user_id
+        column = Property.owner_user_id
         props = (await db.scalars(select(Property).where(column == user.id, Property.deleted_at.is_(None)))).all()
     return {"role": user.role, "identity_required": user.role in trust.DOCUMENT_REVIEW_ROLES,
             "identity_approved": await trust.approved(db, user),
-            "reviews": [view(r) for r in reviews],
+            "reviews": [view(r) for r in reviews if r.scope == "identity" or any(p.id == r.scope for p in props)],
             "properties": [{"id": p.id, "title": p.title, "status": p.status} for p in props]}
 
 
@@ -170,9 +170,8 @@ async def submit(body: Submission, response: Response, db: AsyncSession = Depend
     scope = body.property_id or "identity"
     if scope != "identity":
         prop = await db.get(Property, scope)
-        if not prop or prop.deleted_at or not ((user.role == "landlord" and prop.owner_user_id == user.id) or (
-            user.role == "agent" and prop.agent_user_id == user.id)):
-            raise ForbiddenError("You may only submit evidence for a property you own or manage")
+        if not prop or prop.deleted_at or user.role not in trust.PROVIDERS or prop.owner_user_id != user.id:
+            raise ForbiddenError("Only the property owner may submit property authority evidence")
     kinds = expected(user.role, scope, body.business_registered)
     if len(body.documents) != len(kinds) or {d.kind for d in body.documents} != kinds or len({d.key for d in body.documents}) != len(kinds):
         raise ValidationAppError("Submit all required documents for this account or property")
@@ -351,7 +350,7 @@ async def decide(review_id: str, body: Decision, response: Response, db: AsyncSe
             raise ValidationAppError("Confirm inspector onboarding and training first")
         if row.scope != "identity":
             prop = await db.get(Property, row.scope)
-            if not prop or prop.deleted_at or (row.role == "landlord" and prop.owner_user_id != user.id) or (row.role == "agent" and prop.agent_user_id != user.id):
+            if not prop or prop.deleted_at or prop.owner_user_id != user.id:
                 raise ConflictError("The property assignment has changed")
         store = private_storage()
         try:

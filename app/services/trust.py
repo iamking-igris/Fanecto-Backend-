@@ -8,7 +8,7 @@ from app.models.trust import TrustReview
 from app.models.user import User
 from app.models.property import Property
 from app.models.messaging import Conversation, ConversationParticipant
-from app.models.platform import AuditLog, Notification, RentPaymentRequest
+from app.models.platform import AgentAgreement, AuditLog, Notification, RentPaymentRequest
 from app.models.inspection import Inspection
 
 PROVIDERS = {"landlord", "agent"}
@@ -22,7 +22,10 @@ def active_review_clause():
     """Reviews actionable under the current policy, including role changes."""
     return and_(TrustReview.role.in_(DOCUMENT_REVIEW_ROLES),
                 select(User.id).where(User.id == TrustReview.user_id,
-                    User.role == TrustReview.role).correlate(TrustReview).exists())
+                    User.role == TrustReview.role).correlate(TrustReview).exists(),
+                or_(TrustReview.scope == "identity", select(Property.id).where(
+                    Property.id == TrustReview.scope, Property.owner_user_id == TrustReview.user_id,
+                    Property.deleted_at.is_(None)).correlate(TrustReview).exists()))
 
 
 async def review_for(db, user, scope="identity"):
@@ -56,20 +59,23 @@ async def require_property(db, property_id):
     prop = await db.get(Property, property_id)
     if not prop or prop.deleted_at:
         raise NotFoundError("Property unavailable")
-    ids = {uid for uid in (prop.owner_user_id, prop.agent_user_id) if uid}
-    if not ids:
-        raise ForbiddenError("Property authority has not been approved.")
-    for uid in ids:
-        provider = await db.get(User, uid)
-        if not provider or provider.role not in PROVIDERS or not await approved(db, provider, prop.id):
-            raise ForbiddenError("This property is awaiting identity and property authority approval.")
+    owner = await db.get(User, prop.owner_user_id) if prop.owner_user_id else None
+    if not owner or owner.role not in PROVIDERS or not await approved(db, owner, prop.id):
+        raise ForbiddenError("The property owner must complete identity and property authority approval.")
+    if prop.agent_user_id and prop.agent_user_id != prop.owner_user_id:
+        agent = await db.get(User, prop.agent_user_id)
+        agreement = await db.scalar(select(AgentAgreement.id).where(
+            AgentAgreement.property_id == prop.id, AgentAgreement.landlord_id == prop.owner_user_id,
+            AgentAgreement.agent_id == prop.agent_user_id, AgentAgreement.status == "active").limit(1))
+        if not agreement or not agent or agent.role != "agent" or not await approved(db, agent):
+            raise ForbiddenError("The managing agent needs approved identity and an active management agreement.")
     return prop
 
 
 async def pause_properties(db, user_id, scope="identity"):
     conditions = [Property.status == "published", or_(Property.owner_user_id == user_id, Property.agent_user_id == user_id)]
     if scope != "identity":
-        conditions.append(Property.id == scope)
+        conditions.extend([Property.id == scope, Property.owner_user_id == user_id])
     await db.execute(update(Property).where(*conditions).values(status="unpublished"))
 
 
@@ -104,18 +110,26 @@ async def guard_conversation(db, user, conversation_id):
 
 def public_property_clause():
     """Fail closed in catalog even if status is stale or a provider is suspended."""
-    def eligible(column):
-        user, identity, authority = aliased(User), aliased(TrustReview), aliased(TrustReview)
-        return select(user.id).join(identity, and_(
+    def eligible(column, *, owner):
+        user, identity = aliased(User), aliased(TrustReview)
+        query = select(user.id).join(identity, and_(
             identity.user_id == user.id, identity.role == user.role,
-            identity.scope == "identity", identity.status == "approved")).join(authority, and_(
-            authority.user_id == user.id, authority.role == user.role,
-            authority.scope == Property.id, authority.status == "approved")).where(
-                user.id == column, user.role.in_(PROVIDERS),
-                user.account_status == "active", user.verification_status == "verified"
-            ).correlate(Property).exists()
-    return and_(Property.owner_user_id.is_not(None), eligible(Property.owner_user_id),
-                or_(Property.agent_user_id.is_(None), eligible(Property.agent_user_id)))
+            identity.scope == "identity", identity.status == "approved"))
+        if owner:
+            authority = aliased(TrustReview)
+            query = query.join(authority, and_(authority.user_id == user.id,
+                authority.role == user.role, authority.scope == Property.id,
+                authority.status == "approved"))
+        return query.where(user.id == column, user.role.in_(PROVIDERS if owner else {"agent"}),
+            user.account_status == "active", user.verification_status == "verified"
+        ).correlate(Property).exists()
+    agreement = select(AgentAgreement.id).where(
+        AgentAgreement.property_id == Property.id, AgentAgreement.landlord_id == Property.owner_user_id,
+        AgentAgreement.agent_id == Property.agent_user_id, AgentAgreement.status == "active"
+    ).correlate(Property).exists()
+    return and_(Property.owner_user_id.is_not(None), eligible(Property.owner_user_id, owner=True),
+                or_(Property.agent_user_id.is_(None), Property.agent_user_id == Property.owner_user_id,
+                    and_(eligible(Property.agent_user_id, owner=False), agreement)))
 
 
 async def publish_first_approved_drafts(db, *, user, scope, admin_id):

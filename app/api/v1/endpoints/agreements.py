@@ -664,10 +664,12 @@ async def decide(
             raise ConflictError("Listing or agent is no longer eligible")
         await require_identity(db, agent)
         await require_identity(db, owner)
+        from app.services.trust import approved
+        if not await approved(db, owner, prop.id):
+            raise ForbiddenError("The landlord must verify this property before management can begin.")
         prop.agent_user_id = a.agent_id
-        # A new manager must submit property-specific authorisation.
-        if prop.status == "published":
-            prop.status = "unpublished"
+        # Owner authority remains valid; the accepted agreement authorises
+        # the identity-verified agent. Do not unpublish an approved listing.
         a.status = "active"
     a.version += 1
     record(db, a, user, body.action)

@@ -146,13 +146,15 @@ def test_landlord_identity_and_property_authority_are_both_required(client):
 
 
 def test_auto_publish_waits_for_all_providers_and_preserves_manual_unpublish(client):
-    lt, _ = _register(client, "landlord")
+    lt, landlord = _register(client, "landlord")
     at, agent = _register(client, "agent")
     h, ah, ops = _auth(lt), _auth(at), admin(client)
     pid = property_draft(client, h)
     unrelated = property_draft(client, h, title="Unrelated draft")
     assert unrelated != pid
     _db_exec("UPDATE properties SET agent_user_id=? WHERE id=?", (agent["id"], pid))
+    _db_exec("INSERT INTO agent_agreements (id, landlord_id, agent_id, property_id, proposer_id, status, commission_value, version) VALUES (?, ?, ?, ?, ?, 'active', 5, 1)",
+             (str(uuid.uuid4()), landlord["id"], agent["id"], pid, landlord["id"]))
     def status(property_id):
         return next(p["status"] for p in client.get("/api/v1/properties/mine", headers=h).json()
                     if p["id"] == property_id)
@@ -164,13 +166,19 @@ def test_auto_publish_waits_for_all_providers_and_preserves_manual_unpublish(cli
         return result.json()
     # Approval order is intentionally reversed: property authorities first.
     approve(h, "ownership_evidence", property_id=pid)
-    approve(ah, "authority_evidence", property_id=pid)
+    assert not any(p["id"] == pid for p in client.get(ROOT + "/me", headers=ah).json()["properties"])
+    assert submit(client, ah, {"authority_evidence": upload(client, ah)}, property_id=pid).status_code == 403
+    own = property_draft(client, ah, title="Agent-owned draft")
+    approve(ah, "authority_evidence", property_id=own)
     assert status(pid) == "draft"
     approve(h, "nin_evidence")
     assert status(pid) == "draft"
     assert client.get(f"/api/v1/properties/{pid}").status_code == 404
     identity = approve(ah, "nin_evidence", business_registered=False)
     assert status(pid) == "published"
+    managed = next(p for p in client.get("/api/v1/properties/mine", headers=ah).json() if p["id"] == pid)
+    assert managed["owner_authority_approved"] is True
+    assert next(p for p in client.get("/api/v1/properties/mine", headers=ah).json() if p["id"] == own)["status"] == "published"
     assert status(unrelated) == "draft"
     assert client.get(f"/api/v1/properties/{pid}").status_code == 200
     assert client.post(f"/api/v1/properties/{pid}/unpublish", headers=h).status_code == 200
