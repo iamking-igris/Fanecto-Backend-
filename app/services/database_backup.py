@@ -1,4 +1,4 @@
-"""Private encrypted PostgreSQL snapshots. No restore privileges in the web service."""
+"""Private PostgreSQL snapshots. No restore privileges in the web service."""
 from __future__ import annotations
 
 import asyncio
@@ -32,7 +32,8 @@ RETENTION = timedelta(days=30)
 RETRY = timedelta(minutes=15)
 LOCK_ID = 625271840185
 REQUIRED = ("BACKUP_NEON_URL", "BACKUP_R2_ACCOUNT_ID", "BACKUP_R2_ACCESS_KEY_ID",
-            "BACKUP_R2_SECRET_ACCESS_KEY", "BACKUP_AGE_RECIPIENT")
+            "BACKUP_R2_SECRET_ACCESS_KEY")
+MODES = {"age", "r2-managed"}
 RUN_ID = re.compile(r"^[0-9a-f]{32}$")
 _local_lock = asyncio.Lock()
 _active: asyncio.Task | None = None
@@ -70,8 +71,17 @@ def pg_environment(env):
             "PGCONNECT_TIMEOUT": "15"}
 
 
+def encryption_mode(env):
+    return env.get("BACKUP_ENCRYPTION_MODE", "age").strip().lower()
+
+
 def config_issues(env, live_url, *, tools=True):
+    mode = encryption_mode(env)
     issues = [name for name in REQUIRED if not env.get(name, "").strip()]
+    if mode not in MODES:
+        issues.append("BACKUP_ENCRYPTION_MODE (age or r2-managed)")
+    if mode == "age" and not re.fullmatch(r"age1[0-9a-z]{58}", env.get("BACKUP_AGE_RECIPIENT", "")):
+        issues.append("BACKUP_AGE_RECIPIENT (public key required)")
     if "BACKUP_NEON_URL" not in issues:
         try:
             p = urlsplit(env["BACKUP_NEON_URL"])
@@ -88,14 +98,13 @@ def config_issues(env, live_url, *, tools=True):
             issues.append("BACKUP_NEON_URL (direct URI for the same live database with TLS)")
     if "BACKUP_R2_ACCOUNT_ID" not in issues and not re.fullmatch(r"[0-9a-fA-F]{32}", env["BACKUP_R2_ACCOUNT_ID"]):
         issues.append("BACKUP_R2_ACCOUNT_ID (invalid)")
-    if "BACKUP_AGE_RECIPIENT" not in issues and not re.fullmatch(r"age1[0-9a-z]{58}", env["BACKUP_AGE_RECIPIENT"]):
-        issues.append("BACKUP_AGE_RECIPIENT (public key required)")
     if env.get("BACKUP_R2_ACCESS_KEY_ID") and env.get("BACKUP_R2_ACCESS_KEY_ID") == env.get("R2_ACCESS_KEY_ID"):
         issues.append("Backup R2 credentials must be separate from application media credentials")
     if BUCKET in {env.get("R2_BUCKET_NAME"), env.get("R2_PUBLIC_BUCKET_NAME")}:
         issues.append("Backup bucket must be separate from application media buckets")
     if tools:
-        issues.extend(f"Missing executable: {name}" for name in ("pg_dump", "pg_restore", "age") if not shutil.which(name))
+        required_tools = ("pg_dump", "pg_restore", "age") if mode == "age" else ("pg_dump", "pg_restore")
+        issues.extend(f"Missing executable: {name}" for name in required_tools if not shutil.which(name))
     return issues
 
 
@@ -156,10 +165,17 @@ def archive_key(row):
     stamp = datetime.fromisoformat(row["started_at"])
     if not RUN_ID.fullmatch(row["id"]):
         raise BackupError("Invalid backup identifier.")
-    return f"neon/{stamp:%Y/%m/%d}/{stamp:%Y%m%dT%H%M%SZ}-{row['id']}.dump.age"
+    mode = row.get("encryption_mode", "age")
+    if mode not in MODES:
+        raise BackupError("Invalid backup encryption mode.")
+    extension = ".dump.age" if mode == "age" else ".dump"
+    return f"neon/{stamp:%Y/%m/%d}/{stamp:%Y%m%dT%H%M%SZ}-{row['id']}{extension}"
 
 
 def export_snapshot(s3, row, env):
+    mode = encryption_mode(env)
+    if mode not in MODES or row.get("encryption_mode", mode) != mode:
+        raise BackupError("Backup encryption mode is invalid or changed.")
     # No application keys, database URI or R2 credentials in subprocess args.
     common = {k: v for k, v in env.items() if k in {"PATH", "HOME", "LANG", "LC_ALL", "TMPDIR"}}
     with tempfile.TemporaryDirectory(prefix="fanecto-db-") as folder:
@@ -170,22 +186,31 @@ def export_snapshot(s3, row, env):
         if not plain.is_file() or plain.stat().st_size == 0:
             raise BackupError("Database export was empty.")
         run_command("Archive validation", ["pg_restore", "--file=/dev/null", str(plain)], common, 300)
-        run_command("Encryption", ["age", "--recipient", env["BACKUP_AGE_RECIPIENT"], "--output", str(encrypted), str(plain)], common, 300)
-        if not encrypted.is_file():
-            raise BackupError("Encryption did not create a file.")
-        with encrypted.open("rb") as file:
-            if file.readline(64) != b"age-encryption.org/v1\n":
-                raise BackupError("Invalid encrypted archive.")
-        plain.unlink()
-        checksum = digest(encrypted)
-        size = encrypted.stat().st_size
-        key = archive_key(row)
-        s3.upload_file(str(encrypted), BUCKET, key, ExtraArgs={"ContentType": "application/octet-stream",
-                       "Metadata": {"sha256": checksum}, "ContentDisposition": 'attachment; filename="fanecto-' + row["id"] + '.dump.age"'})
+        if mode == "age":
+            run_command("Encryption", ["age", "--recipient", env["BACKUP_AGE_RECIPIENT"], "--output", str(encrypted), str(plain)], common, 300)
+            if not encrypted.is_file():
+                raise BackupError("Encryption did not create a file.")
+            with encrypted.open("rb") as file:
+                if file.readline(64) != b"age-encryption.org/v1\n":
+                    raise BackupError("Invalid encrypted archive.")
+            plain.unlink()
+            upload = encrypted
+        else:
+            # R2 encrypts at rest automatically. HTTPS protects transfer. The
+            # downloaded archive is readable, so never issue browser links.
+            upload = plain
+        checksum = digest(upload)
+        size = upload.stat().st_size
+        key = archive_key({**row, "encryption_mode": mode})
+        extension = ".dump.age" if mode == "age" else ".dump"
+        s3.upload_file(str(upload), BUCKET, key, ExtraArgs={"ContentType": "application/octet-stream",
+                       "Metadata": {"sha256": checksum, "encryption-mode": mode},
+                       "ContentDisposition": 'attachment; filename="fanecto-' + row["id"] + extension + '"'})
         s3.download_file(BUCKET, key, str(downloaded))
         if downloaded.stat().st_size != size or digest(downloaded) != checksum:
             raise BackupError("Uploaded copy failed checksum validation.")
-        return {"size_bytes": size, "sha256": checksum}
+        return {"size_bytes": size, "sha256": checksum, "encryption_mode": mode}
+
 
 
 def schedule_due(history, timestamp):
@@ -298,7 +323,8 @@ async def start_backup(actor_id=None):
             if actor_id is not None and history and stamp - datetime.fromisoformat(history[0]["started_at"]) < RETRY:
                 raise BackupError("Wait 15 minutes before starting another backup.")
             row = {"id": uuid.uuid4().hex, "started_at": stamp.isoformat(), "status": "running",
-                   "trigger": "manual" if actor_id else "scheduled", "actor_id": actor_id}
+                   "trigger": "manual" if actor_id else "scheduled", "actor_id": actor_id,
+                   "encryption_mode": encryption_mode(os.environ)}
             history.insert(0, row)
             await asyncio.to_thread(save_history, s3, history)
             _active = asyncio.create_task(complete_backup(conn, s3, history, row))
@@ -334,7 +360,7 @@ async def status(user_id):
     latest_success = next((row for row in history if row["status"] == "verified"), None)
     next_due = (datetime.fromisoformat(latest_success["started_at"]) + INTERVAL) if latest_success else None
     return {"enabled": enabled(), "ready": ready, "issues": issues, "can_manage": operator(user_id),
-            "interval_hours": 6, "retention_days": 30,
+            "interval_hours": 6, "retention_days": 30, "encryption_mode": encryption_mode(os.environ),
             "last_verified_at": latest_success["finished_at"] if latest_success else None,
             "next_due_at": next_due.isoformat() if next_due else None,
             "overdue": bool(enabled() and (next_due is None or now() > next_due + RETRY)),
@@ -348,6 +374,8 @@ def download_link(s3, backup_id):
     row = next((row for row in retained(read_history(s3)) if row["id"] == backup_id and row["status"] == "verified"), None)
     if row is None:
         raise BackupError("Verified backup not found.")
+    if row.get("encryption_mode", "age") != "age":
+        raise BackupError("Cloudflare-managed archives must be recovered through the private R2 console.")
     key = archive_key(row)
     info = s3.head_object(Bucket=BUCKET, Key=key)
     if info["ContentLength"] != row["size_bytes"] or info["Metadata"].get("sha256") != row["sha256"]:
