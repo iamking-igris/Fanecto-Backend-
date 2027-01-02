@@ -245,3 +245,71 @@ def test_r2_managed_mode_explicit_and_no_age_dependency(monkeypatch):
     backup.save_history(s3, [row])
     with pytest.raises(backup.BackupError, match="private R2 console"):
         backup.download_link(s3, row["id"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["neon_connection", "r2_history_read", "r2_history_write"])
+async def test_manual_start_reports_safe_stage_and_releases_lock(monkeypatch, stage):
+    import asyncio
+
+    class Lock:
+        closed = False
+        async def close(self):
+            self.closed = True
+
+    conn = Lock()
+    s3 = Storage()
+    async def lock():
+        if stage == "neon_connection":
+            raise RuntimeError("synthetic private connection detail")
+        return conn
+
+    def fail(*args):
+        raise RuntimeError("synthetic private storage detail")
+
+    monkeypatch.setattr(backup, "enabled", lambda: True)
+    monkeypatch.setattr(backup, "configuration", lambda: [])
+    monkeypatch.setattr(backup, "open_lock", lock)
+    monkeypatch.setattr(backup, "client", lambda: s3)
+    monkeypatch.setattr(backup, "_local_lock", asyncio.Lock())
+    monkeypatch.setattr(backup, "_active", None)
+    if stage == "r2_history_read":
+        monkeypatch.setattr(backup, "read_history", fail)
+    if stage == "r2_history_write":
+        monkeypatch.setattr(backup, "save_history", fail)
+    with pytest.raises(backup.BackupStartError) as err:
+        await backup.start_backup("admin")
+    assert err.value.stage == stage
+    assert "synthetic private" not in str(err.value)
+    assert backup._active is None
+    assert conn.closed == (stage != "neon_connection")
+
+
+@pytest.mark.asyncio
+async def test_manual_backup_creates_verified_snapshot(monkeypatch):
+    import asyncio
+
+    class Lock:
+        async def fetchval(self, *args):
+            return 1
+        async def close(self):
+            pass
+
+    async def lock():
+        return Lock()
+
+    s3 = Storage()
+    monkeypatch.setattr(backup, "enabled", lambda: True)
+    monkeypatch.setattr(backup, "configuration", lambda: [])
+    monkeypatch.setattr(backup, "open_lock", lock)
+    monkeypatch.setattr(backup, "client", lambda: s3)
+    monkeypatch.setattr(backup, "export_snapshot", lambda *args: {"sha256": "a"*64, "size_bytes": 12})
+    monkeypatch.setattr(backup, "_local_lock", asyncio.Lock())
+    monkeypatch.setattr(backup, "_active", None)
+    run_id = await backup.start_backup("admin")
+    assert run_id
+    await backup.finish_active()
+    history = backup.read_history(s3)
+    assert history[0]["id"] == run_id
+    assert history[0]["trigger"] == "manual"
+    assert history[0]["status"] == "verified"
