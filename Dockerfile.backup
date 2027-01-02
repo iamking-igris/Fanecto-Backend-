@@ -1,0 +1,18 @@
+# PostgreSQL client 18 supports server versions up to 18; upgrade this image
+# before upgrading Neon to a newer major version.
+FROM postgres:18-bookworm
+RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-venv age ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && python3 -m venv /opt/fanecto
+ENV PATH="/opt/fanecto/bin:$PATH" PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY app ./app
+COPY alembic ./alembic
+COPY alembic.ini .
+RUN chown -R postgres:postgres /app
+USER postgres
+# Override default postgres server entrypoint, not starting a local database.
+ENTRYPOINT []
+CMD ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}"]

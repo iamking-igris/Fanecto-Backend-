@@ -25,6 +25,7 @@ from app.services.push_delivery import push_loop
 from app.services.roommate_service import availability_loop
 from app.services.payment_reconciliation import reconciliation_loop
 from app.services.security_monitor import monitor_loop, observe
+from app.services.database_backup import backup_loop, finish_active
 import app.models  # noqa: F401
 
 logger = logging.getLogger(__name__)
@@ -45,14 +46,16 @@ async def lifespan(_: FastAPI):
     email = asyncio.create_task(email_loop())
     push = asyncio.create_task(push_loop())
     security = asyncio.create_task(monitor_loop())
+    backups = asyncio.create_task(backup_loop())
     try:
         yield
     finally:
-        for task in (cleanup, oauth_cleanup, reconciliation, availability, email, push, security):
+        for task in (cleanup, oauth_cleanup, reconciliation, availability, email, push, security, backups):
             task.cancel()
-        for task in (cleanup, oauth_cleanup, reconciliation, availability, email, push, security):
+        for task in (cleanup, oauth_cleanup, reconciliation, availability, email, push, security, backups):
             with suppress(asyncio.CancelledError):
                 await task
+        await finish_active()
         await engine.dispose()
 
 
