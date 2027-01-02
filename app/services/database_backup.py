@@ -43,6 +43,20 @@ class BackupError(Exception):
     """Only fixed, secret-free messages may be exposed."""
 
 
+class BackupStartError(BackupError):
+    """A safe, stage-specific failure while starting a backup."""
+    MESSAGES = {
+        "neon_connection": "Could not connect to the backup Neon database or acquire its coordination lock.",
+        "r2_history_read": "Could not read backup history from private R2 storage.",
+        "r2_history_write": "Could not write backup history to private R2 storage. Check the backup bucket write permission.",
+    }
+
+    def __init__(self, stage, cause):
+        self.stage = stage
+        super().__init__(self.MESSAGES[stage])
+        log.error("Backup startup failed at %s (%s)", stage, type(cause).__name__)
+
+
 def now():
     return datetime.now(timezone.utc)
 
@@ -301,13 +315,18 @@ async def start_backup(actor_id=None):
     async with _local_lock:
         if _active and not _active.done():
             return None
-        conn = await open_lock()
+        try:
+            conn = await open_lock()
+        except Exception as exc:
+            raise BackupStartError("neon_connection", exc) from None
         if conn is None:
             return None
         handed_off = False
+        stage = "r2_history_read"
         try:
             s3 = client()
             history = retained(await asyncio.to_thread(read_history, s3))
+            stage = "r2_history_write"
             stamp = now()
             # Holding the distributed lock means a previous running record was
             # interrupted (process restart, host shutdown, etc.).
@@ -330,9 +349,14 @@ async def start_backup(actor_id=None):
             _active = asyncio.create_task(complete_backup(conn, s3, history, row))
             handed_off = True
             return row["id"]
+        except BackupError:
+            raise
+        except Exception as exc:
+            raise BackupStartError(stage, exc) from None
         finally:
             if not handed_off:
-                await conn.close()
+                with suppress(Exception):
+                    await conn.close()
 
 
 async def backup_loop():

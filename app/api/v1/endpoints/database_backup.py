@@ -33,6 +33,8 @@ async def create(response: Response, user: User = Depends(require_roles("admin")
     require_operator(user)
     try:
         backup_id = await backups.start_backup(user.id)
+    except backups.BackupStartError as exc:
+        raise FanectoError(str(exc), code="backup_start_" + exc.stage, status_code=503) from None
     except backups.BackupError as exc:
         raise FanectoError(str(exc), status_code=409) from None
     except Exception:
