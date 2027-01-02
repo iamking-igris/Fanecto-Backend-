@@ -58,14 +58,21 @@ SELECT NOT EXISTS (
 
 def run():
     os.umask(0o077)
-    archive = Path(input("Encrypted .dump.age file: ").strip()).expanduser()
+    archive = Path(input("Verified .dump or .dump.age file: ").strip()).expanduser()
+    wrapped = archive.name.endswith(".dump.age")
+    if not wrapped and not archive.name.endswith(".dump"):
+        raise ValueError("Unsupported archive filename.")
     checksum = input("Verified SHA-256 from backup history: ").strip().lower()
     if not re.fullmatch(r"[0-9a-f]{64}", checksum):
         raise ValueError("A verified SHA-256 value is required.")
     with archive.open("rb") as file:
         if hashlib.file_digest(file, "sha256").hexdigest() != checksum:
             raise ValueError("Checksum mismatch; recovery stopped.")
-    identity = Path(input("Offline age private key file: ").strip()).expanduser()
+    identity = Path(input("Offline age private key file: ").strip()).expanduser() if wrapped else None
+    if not wrapped:
+        with archive.open("rb") as file:
+            if file.read(5) != b"PGDMP":
+                raise ValueError("Invalid PostgreSQL archive.")
     live = getpass.getpass("Current live Neon connection URI (used only for comparison): ")
     recovery = getpass.getpass("New isolated Neon recovery connection URI: ")
     env = destination_env(live, recovery)
@@ -80,10 +87,12 @@ def run():
         raise ValueError("Destination is not empty; recovery stopped.")
     common = {k: v for k, v in env.items() if k in {"PATH", "HOME", "LANG", "LC_ALL"}}
     with tempfile.TemporaryDirectory(prefix="fanecto-recovery-") as tmp:
-        dump = Path(tmp) / "recovery.dump"
-        subprocess.run(["age", "-d", "-i", str(identity), "-o", str(dump), str(archive)],
-                       env=common, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL, check=True, timeout=1800)
+        dump = archive
+        if wrapped:
+            dump = Path(tmp) / "recovery.dump"
+            subprocess.run(["age", "-d", "-i", str(identity), "-o", str(dump), str(archive)],
+                           env=common, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, check=True, timeout=1800)
         subprocess.run(["pg_restore", "--no-password", "--exit-on-error", "--single-transaction",
                         "--no-owner", "--no-privileges", "--dbname", env["PGDATABASE"], str(dump)],
                        env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
